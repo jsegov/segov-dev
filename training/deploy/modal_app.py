@@ -13,29 +13,29 @@ standalone model vLLM loads normally — so nothing is dropped. See deploy/READM
 projection mismatch; it is simply wrong for this one.)
 
 COLD STARTS — GPU memory snapshots + vLLM sleep mode (Modal's lfm_snapshot
-recipe). vLLM boots in `@modal.enter(snap=True)`: launch, warm up, then
-`POST /sleep?level=1` (weights to CPU RAM, junk KV cache discarded) so the
+recipe) + image-baked compile/Triton caches.
+At image build time (`Image.run_function`), vLLM warms `torch.compile`,
+TorchInductor, and Triton/FLA kernels into `/opt/ama-cache/*`, eliminating ~95s
+of cold-build JIT overhead. At container boot (`@modal.enter(snap=True)`),
+`_stage_baked_caches()` stages those immutable caches into local `/tmp/*`, vLLM
+boots, runs plain + structured-output + tool-parser warmups, then calls
+`POST /sleep?level=1` (weights to CPU RAM, junk KV cache discarded) so the GPU
 snapshot captures a fully-initialized engine. After restore, `snap=False` wakes
-it. This replaces the whole boot — import, CUDA init, weight load, compile,
-graph capture — with a restore (measured elsewhere: 3B ~118s -> ~12s median).
-Consequences baked in below:
-- NO `--enforce-eager`: compile + CUDA-graph cost is paid once at snapshot
-  creation, and eager costs ~3x decode throughput on a small model. This also
-  makes the persisted /root/.cache/vllm compile cache meaningful (it is inert
-  under eager mode). The cache Volume is deployment-specific because changing
-  or deleting Volume files does not invalidate a Modal memory snapshot and can
-  make a restored process reference files that no longer exist.
-- Snapshots build over the first 2-3 cold boots after EVERY deploy; those
-  stay slow. Don't judge cold-start latency until ~boot 4.
-- GPU snapshots are alpha and gated on NVIDIA driver 570+; official examples
-  use A10/H100 — L4 support is UNVERIFIED. If snapshot creation fails on L4,
-  switch gpu="L4" -> "A10" (same 24GB class, snapshot-proven).
+it in ~0.5s. Consequences baked in below:
+- NO `--enforce-eager`: compile + CUDA-graph cost is paid at image/snapshot
+  creation, and eager costs ~3x decode throughput on a small model.
+- No RW `/root/.cache/vllm` Volume: RW Volumes do async background commits and
+  can trigger silent 9P `vfs.CompleteRestore()` fallbacks on snapshot restore.
+  Image-baked caches staged into `/tmp` avoid all 9P Volume mutations, and
+  `ama-merged` is mounted `read_only=True`.
+- Snapshots build over the first 1-3 cold boots per worker SKU after EVERY
+  deploy; steady-state A10 restores hit ~6.5-11.8s end-to-end (~51.8 tok/s).
 
 Modal deployment script, run with the SDK pinned by this repo's uv lockfile:
 
     # stage the ~9.3GB merged model (from export_adapter merged=true) and parity template into a Volume
     uv run modal volume create ama-merged
-    uv run modal volume put ama-merged ./data/adapters/qwen3.5-4b-merged /qwen
+    uv run modal volume put ama-merged ./data/models/CANDIDATE_ID /qwen
     uv run modal volume put ama-merged deploy/chat_template_parity.jinja /chat_template_parity.jinja
 
     # deploy (`deploy`, not `run` — snapshots/stable URL need deploy)
@@ -53,17 +53,29 @@ parity vs the tinker qwen3_5_disable_thinking renderer; (4) behavioral parity vs
 """
 
 import json
+import os
+import shutil
 import subprocess
 import time
 import urllib.error
 import urllib.request
 
 import modal
-from ama_training.serving_identity import (
-    VLLM_VERSION,
-    MAX_CONCURRENT_INPUTS,
-    build_server_command,
-)
+
+# Image.run_function(bake_vllm_caches) executes before .add_local_python_source("ama_training")
+# so edits to unrelated ama_training modules do not invalidate the baked GPU compile cache.
+try:
+    from ama_training.serving_identity import (
+        MAX_CONCURRENT_INPUTS,
+        MAX_MODEL_LEN,
+        VLLM_VERSION,
+        build_server_command,
+    )
+except ModuleNotFoundError:
+    VLLM_VERSION = "0.21.0"
+    MAX_MODEL_LEN = 32768
+    MAX_CONCURRENT_INPUTS = 8
+    build_server_command = None
 
 # --- Serving identity ---------------------------------------------------------
 # The merged standalone model, staged into the ama-merged Volume (mount below).
@@ -71,14 +83,14 @@ MERGED_MODEL_DIR = "/models/qwen"  # = <volume mount>/qwen from `modal volume pu
 SERVED_NAME = "ama"  # the model id the AI SDK requests
 VLLM_PORT = 8000
 VLLM_BASE = f"http://127.0.0.1:{VLLM_PORT}"
+BAKED_CACHE_ROOT = "/opt/ama-cache"
+SERVING_GPU = "A10"
+SERVING_CPU = 8.0
+SERVING_MEMORY_MB = 24576
 
-# vLLM moves fast and parser names change between releases — pin explicitly and
-# re-verify the flags against this version (see deploy/README.md version notes).
-# Treat this cache as immutable while this deployment is live. Bump the suffix
-# when changing vLLM, the model, or compilation flags instead of clearing files
-# in place; Modal snapshots do not track Volume mutations.
-VLLM_CACHE_VOLUME_NAME = "ama-vllm-cache-v0210-qwen35-4b-32k-v1"
-
+# Runtime caches live in local /tmp (seeded from BAKED_CACHE_ROOT at snap=True
+# start) instead of a RW Modal Volume so snapshot restores never hit async-commit
+# 9P walk errors.
 VLLM_ENV = {
     # Exposes vLLM's /sleep and /wake_up endpoints (sleep-mode control).
     "VLLM_SERVER_DEV_MODE": "1",
@@ -89,6 +101,18 @@ VLLM_ENV = {
     # with, so disable only that store poll while retaining the NCCL watchdog
     # and heartbeat monitor.
     "TORCH_NCCL_DUMP_ON_TIMEOUT": "0",
+    # Avoid an ~83-121s cold-boot FlashInfer nvcc/ninja sampler JIT compile
+    # when vllm==0.21.0 omits flashinfer-jit-cache cubins (attention/GDN still
+    # use FlashAttention v2 + Triton/FLA).
+    "VLLM_USE_FLASHINFER_SAMPLER": "0",
+    # Skip CUDA graph memory estimation overhead during cold builds.
+    "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS": "0",
+    "VLLM_NO_USAGE_STATS": "1",
+    "VLLM_CACHE_ROOT": "/tmp/vllm-cache",
+    "TORCHINDUCTOR_CACHE_DIR": "/tmp/inductor-cache",
+    "TRITON_CACHE_DIR": "/tmp/triton-cache",
+    "FLASHINFER_WORKSPACE_BASE": "/tmp/flashinfer-cache",
+    "CUDA_CACHE_PATH": "/tmp/cuda-cache",
 }
 
 # Training-matched template (deploy/chat_template_parity.jinja, staged on the
@@ -101,26 +125,162 @@ VLLM_ENV = {
 # merge in tool-call history turns — chunked vs one-shot tokenization).
 CUSTOM_CHAT_TEMPLATE: str | None = "/models/chat_template_parity.jinja"
 
+# Mount ama-merged read-only so Volume metadata/lock handling never disrupts
+# GPU memory snapshot restores.
+merged_volume = modal.Volume.from_name("ama-merged", create_if_missing=True).with_mount_options(
+    read_only=True
+)
+
+
+def bake_vllm_caches(
+    *,
+    max_model_len: int = MAX_MODEL_LEN,
+    max_concurrent_inputs: int = MAX_CONCURRENT_INPUTS,
+) -> None:
+    """Pre-compile vLLM torch.compile, Inductor, and Triton caches into the image."""
+    model_config_path = os.path.join(MERGED_MODEL_DIR, "config.json")
+    if not os.path.exists(model_config_path):
+        print(f"[bake] skipped: {model_config_path} is not staged yet", flush=True)
+        return
+
+    baked_dirs = {
+        "VLLM_CACHE_ROOT": f"{BAKED_CACHE_ROOT}/vllm-cache",
+        "TORCHINDUCTOR_CACHE_DIR": f"{BAKED_CACHE_ROOT}/inductor-cache",
+        "TRITON_CACHE_DIR": f"{BAKED_CACHE_ROOT}/triton-cache",
+        "FLASHINFER_WORKSPACE_BASE": f"{BAKED_CACHE_ROOT}/flashinfer-cache",
+        "CUDA_CACHE_PATH": f"{BAKED_CACHE_ROOT}/cuda-cache",
+    }
+    env = os.environ.copy()
+    env.update(VLLM_ENV)
+    env.update(baked_dirs)
+    for directory in baked_dirs.values():
+        os.makedirs(directory, exist_ok=True)
+
+    command = [
+        "vllm",
+        "serve",
+        MERGED_MODEL_DIR,
+        "--served-model-name",
+        SERVED_NAME,
+        "--max-model-len",
+        str(max_model_len),
+        "--max-num-seqs",
+        str(max_concurrent_inputs),
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "qwen3_xml",
+        "--reasoning-parser",
+        "qwen3",
+        "--default-chat-template-kwargs",
+        json.dumps({"enable_thinking": False}),
+        "--language-model-only",
+        "--enable-force-include-usage",
+        "--compilation-config",
+        json.dumps({"cudagraph_capture_sizes": [1, 2, 4, 8]}),
+        "--gpu-memory-utilization",
+        "0.85",
+        "--safetensors-load-strategy",
+        "prefetch",
+        "--enable-sleep-mode",
+        "--port",
+        str(VLLM_PORT),
+    ]
+    if CUSTOM_CHAT_TEMPLATE and os.path.exists(CUSTOM_CHAT_TEMPLATE):
+        command.extend(["--chat-template", CUSTOM_CHAT_TEMPLATE])
+
+    started_at = time.monotonic()
+    process = subprocess.Popen(command, env=env)
+    try:
+        _wait_for_vllm(process, timeout_s=10 * 60)
+        for payload in (
+            {
+                "model": SERVED_NAME,
+                "messages": [{"role": "user", "content": "warmup"}],
+                "max_tokens": 4,
+                "temperature": 0,
+                "seed": 1,
+            },
+            {
+                "model": SERVED_NAME,
+                "messages": [{"role": "user", "content": "Who is Jonathan?"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "ama_answer",
+                        "strict": True,
+                        "schema": {
+                            "type": "object",
+                            "properties": {"answer": {"type": "string"}},
+                            "required": ["answer"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "max_tokens": 8,
+                "temperature": 0,
+                "seed": 1,
+            },
+            {
+                "model": SERVED_NAME,
+                "messages": [{"role": "user", "content": "Return {\"ok\": true} as JSON."}],
+                "response_format": {"type": "json_object"},
+                "max_tokens": 4,
+                "temperature": 0,
+                "seed": 1,
+            },
+        ):
+            _post("/v1/chat/completions", payload, timeout=180)
+        print(f"[bake] completed in {time.monotonic() - started_at:.2f}s", flush=True)
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+
+def _stage_baked_caches() -> None:
+    """Copy image-baked compile caches into local /tmp before starting vLLM."""
+    mapping = {
+        f"{BAKED_CACHE_ROOT}/vllm-cache": VLLM_ENV["VLLM_CACHE_ROOT"],
+        f"{BAKED_CACHE_ROOT}/inductor-cache": VLLM_ENV["TORCHINDUCTOR_CACHE_DIR"],
+        f"{BAKED_CACHE_ROOT}/triton-cache": VLLM_ENV["TRITON_CACHE_DIR"],
+        f"{BAKED_CACHE_ROOT}/flashinfer-cache": VLLM_ENV["FLASHINFER_WORKSPACE_BASE"],
+        f"{BAKED_CACHE_ROOT}/cuda-cache": VLLM_ENV["CUDA_CACHE_PATH"],
+    }
+    for src, dst in mapping.items():
+        if os.path.isdir(src):
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            os.makedirs(dst, exist_ok=True)
+
+
 vllm_image = (
     modal.Image.from_registry("nvidia/cuda:12.9.0-devel-ubuntu22.04", add_python="3.12")
     .entrypoint([])
     .uv_pip_install(f"vllm=={VLLM_VERSION}", "rfc8785==0.1.4")
     .env(VLLM_ENV)
+    .run_function(
+        bake_vllm_caches,
+        gpu=SERVING_GPU,
+        cpu=SERVING_CPU,
+        memory=SERVING_MEMORY_MB,
+        volumes={"/models": merged_volume},
+        kwargs={
+            "max_model_len": MAX_MODEL_LEN,
+            "max_concurrent_inputs": MAX_CONCURRENT_INPUTS,
+        },
+        timeout=20 * 60,
+    )
     .add_local_python_source("ama_training")
 )
 
 app = modal.App("ama-vllm")
 
-# The merged model is self-contained (weights + tokenizer + config), so serving
-# needs no HF download — just this Volume. A deployment-specific cache persists
-# torch.compile artifacts across the 2-3 snapshot-building boots without
-# allowing an unrelated deployment to mutate paths captured by this snapshot.
-merged_volume = modal.Volume.from_name("ama-merged", create_if_missing=True)
-vllm_cache = modal.Volume.from_name(VLLM_CACHE_VOLUME_NAME, create_if_missing=True)
-
 VOLUMES = {
     "/models": merged_volume,
-    "/root/.cache/vllm": vllm_cache,
 }
 
 
@@ -135,7 +295,7 @@ def _wait_for_vllm(process: subprocess.Popen, timeout_s: float) -> None:
                     return
         except (urllib.error.URLError, ConnectionError, OSError):
             pass
-        time.sleep(2)
+        time.sleep(0.25)
     raise RuntimeError(f"vLLM did not become healthy within {timeout_s}s")
 
 
@@ -205,7 +365,7 @@ def _wait_for_serving_ready(process: subprocess.Popen, timeout_s: float) -> None
             RuntimeError,
         ) as error:
             last_error = error
-            time.sleep(2)
+            time.sleep(0.2)
 
     raise RuntimeError(f"vLLM did not become serving-ready within {timeout_s}s") from last_error
 
@@ -216,11 +376,12 @@ def _wait_for_serving_ready(process: subprocess.Popen, timeout_s: float) -> None
 # because unauthenticated defaults to False; clients use Modal-Key/Modal-Secret.
 @app.server(
     image=vllm_image,
-    gpu="L4",  # 9.3GB weights + runtime + bounded KV cache target 24GB. If GPU
-    #           snapshots fail on L4 (unverified), switch to "A10".
+    gpu=SERVING_GPU,
+    cpu=SERVING_CPU,
+    memory=SERVING_MEMORY_MB,
     volumes=VOLUMES,
     # 60s (the default) is chat-hostile: a visitor who pauses 2 minutes to read
-    # an answer eats a cold start mid-conversation. 10 min idle on an L4 costs
+    # an answer eats a cold start mid-conversation. 10 min idle on an A10 costs
     # pennies at personal-site traffic; Modal's own vLLM examples use 5-15 min.
     scaledown_window=10 * 60,
     min_containers=0,
@@ -229,7 +390,7 @@ def _wait_for_serving_ready(process: subprocess.Popen, timeout_s: float) -> None
     startup_timeout=15 * 60,
     exit_grace_period=30,
     # GPU memory snapshots (alpha): checkpoint the fully-booted engine so cold
-    # starts become restores. min_containers=1 (~$580/mo) stays not-worth-it.
+    # starts become restores. min_containers=1 stays not-worth-it.
     enable_memory_snapshot=True,
     experimental_options={"enable_gpu_snapshot": True},
 )
@@ -239,28 +400,72 @@ class AmaVllm:
         """Boot + warm vLLM, then sleep it — this state gets snapshotted."""
         if not CUSTOM_CHAT_TEMPLATE:
             raise ValueError("A verified chat template is required")
+        if build_server_command is None:
+            raise RuntimeError("ama_training.serving_identity is required at runtime")
+        _stage_baked_caches()
         # Shared command construction binds advertised identities to actual flags.
         # Verify every model file before starting the snapshotted process.
         cmd = build_server_command(MERGED_MODEL_DIR, CUSTOM_CHAT_TEMPLATE, VLLM_PORT, SERVED_NAME)
         print("launching:", " ".join(cmd))
         self.process = subprocess.Popen(cmd)
         _wait_for_vllm(self.process, timeout_s=10 * 60)
-        # Warm the compiled paths so they're inside the snapshot, not paid by
-        # the first visitor.
-        for _ in range(2):
-            _post(
-                "/v1/chat/completions",
-                {
-                    "model": SERVED_NAME,
-                    "messages": [{"role": "user", "content": "warmup"}],
-                    "max_tokens": 8,
-                    "temperature": 0,
-                    "seed": 1,
+        # Warm plain, structured-output (JSON schema/object bitmask Triton kernel),
+        # and tool-parser paths inside the snapshot so the first live visitor
+        # does not pay first-request JIT compilation latency.
+        for payload in (
+            {
+                "model": SERVED_NAME,
+                "messages": [{"role": "user", "content": "warmup"}],
+                "max_tokens": 4,
+                "temperature": 0,
+                "seed": 1,
+            },
+            {
+                "model": SERVED_NAME,
+                "messages": [{"role": "user", "content": "Who is Jonathan?"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "ama_answer",
+                        "strict": True,
+                        "schema": {
+                            "type": "object",
+                            "properties": {"answer": {"type": "string"}},
+                            "required": ["answer"],
+                            "additionalProperties": False,
+                        },
+                    },
                 },
-                timeout=300,
-            )
+                "max_tokens": 8,
+                "temperature": 0,
+                "seed": 1,
+            },
+            {
+                "model": SERVED_NAME,
+                "messages": [{"role": "user", "content": "Check Jonathan's site info."}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_public_site_content",
+                            "description": "Load Jonathan's public portfolio content.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {},
+                                "additionalProperties": False,
+                            },
+                        },
+                    }
+                ],
+                "tool_choice": "auto",
+                "max_tokens": 16,
+                "temperature": 0,
+                "seed": 1,
+            },
+        ):
+            _post("/v1/chat/completions", payload, timeout=300)
         # Level 1: weights offload to CPU RAM (snapshottable), meaningless
-        # warmup KV cache is discarded. Level 2 would discard the weights.
+        # warmup KV cache is discarded. Level 2 reload_weights is slower E2E.
         _post("/sleep?level=1", timeout=300)
         print("vLLM warmed and sleeping; snapshot will capture this state")
 

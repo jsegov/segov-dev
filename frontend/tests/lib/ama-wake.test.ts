@@ -197,4 +197,30 @@ describe('wakeAmaInferenceEndpoint', () => {
     await expect(resultPromise).resolves.toBe('timed_out')
     expect(fetchSpy).toHaveBeenCalledTimes(2)
   })
+
+  it('caps readiness polling backoff at 1,000ms by default', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))
+    process.env.AMA_INFERENCE_BASE_URL = 'https://example.modal.direct/v1'
+    const fetchSpy = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, status: 503 })
+      .mockResolvedValueOnce({ ok: false, status: 503 })
+      .mockResolvedValueOnce({ ok: false, status: 503 })
+      .mockResolvedValueOnce({ ok: true, status: 200 })
+    globalThis.fetch = fetchSpy as unknown as typeof fetch
+
+    const resultPromise = waitForAmaInferenceEndpoint({ timeoutMs: 5_000 })
+
+    await vi.advanceTimersByTimeAsync(500)
+    expect(fetchSpy).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(fetchSpy).toHaveBeenCalledTimes(3)
+
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(fetchSpy).toHaveBeenCalledTimes(4)
+
+    await expect(resultPromise).resolves.toBe('warmed')
+  })
 })

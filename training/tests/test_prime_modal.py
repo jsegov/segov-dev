@@ -8,6 +8,7 @@ import urllib.error
 import pytest
 
 from deploy.prime_modal import (
+    DEFAULT_RETRY_DELAY_SECONDS,
     ModalPrimeError,
     parse_inference_headers,
     prime_modal_endpoint,
@@ -29,6 +30,10 @@ class Response(io.BytesIO):
 
 def successful_response():
     return Response({"choices": [{"message": {"content": "READY"}}]})
+
+
+def test_default_retry_delay_is_tightened():
+    assert DEFAULT_RETRY_DELAY_SECONDS == 0.5
 
 
 def test_retries_503_and_client_timeout_before_completion():
