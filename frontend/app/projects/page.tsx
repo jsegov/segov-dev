@@ -1,5 +1,4 @@
 import type { Metadata } from 'next'
-import { connection } from 'next/server'
 import { Navbar } from '@/components/navbar'
 import type { ProjectEntry } from '@/lib/content'
 import { getProjects } from '@/lib/content'
@@ -10,9 +9,9 @@ export const metadata: Metadata = {
   description: 'Portfolio of projects by Jonathan Segovia',
 }
 
-export default async function ProjectsPage() {
-  await connection()
+export const revalidate = 300
 
+export default async function ProjectsPage() {
   let projects: ProjectEntry[] = []
   let error = null
 

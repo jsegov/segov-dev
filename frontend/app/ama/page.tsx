@@ -6,7 +6,8 @@ import { useToast } from '@/hooks/use-toast'
 import { DefaultChatTransport } from 'ai'
 import { type UIMessage, useChat } from '@ai-sdk/react'
 import { CornerDownLeft, RotateCcw, Square, Trash2 } from 'lucide-react'
-import { Streamdown } from 'streamdown'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import { observeAmaSseResponse } from '@/lib/ama-sse-diagnostics'
 import {
   getAmaErrorPresentation,
@@ -261,7 +262,15 @@ export default function AMAPage() {
   const [completedAnnouncement, setCompletedAnnouncement] = useState('')
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const hasReportedStorageError = useRef(false)
+  const hasWokenRef = useRef(false)
   const { toast } = useToast()
+  const triggerWake = useCallback(() => {
+    if (hasWokenRef.current) {
+      return
+    }
+    hasWokenRef.current = true
+    void fetch('/api/chat/wake', { method: 'POST' }).catch(() => undefined)
+  }, [])
   const reportStorageError = useCallback(() => {
     if (hasReportedStorageError.current) {
       return
@@ -362,13 +371,6 @@ export default function AMAPage() {
     }
     setHasHydratedMessages(true)
   }, [setMessages, reportStorageError])
-
-  // Fire-and-forget: pre-warm a scale-to-zero inference backend so its cold
-  // start overlaps with the visitor typing their first message. Server route
-  // no-ops when the gateway path is active.
-  useEffect(() => {
-    void fetch('/api/chat/wake', { method: 'POST' }).catch(() => undefined)
-  }, [])
 
   useEffect(() => {
     scrollToBottom()
@@ -552,16 +554,39 @@ export default function AMAPage() {
                           <span>{text}</span>
                         </div>
                       ) : (
-                        <Streamdown
+                        <div
                           className="ama-markdown whitespace-pre-line text-foreground"
-                          disallowedElements={['img']}
-                          isAnimating={isStreamingAssistantMessage}
-                          mode={isStreamingAssistantMessage ? 'streaming' : 'static'}
-                          skipHtml
-                          urlTransform={transformMarkdownUrl}
+                          data-streaming={isStreamingAssistantMessage ? 'true' : 'false'}
                         >
-                          {text}
-                        </Streamdown>
+                          <ReactMarkdown
+                            remarkPlugins={[remarkGfm]}
+                            disallowedElements={['img']}
+                            skipHtml
+                            urlTransform={(url) => transformMarkdownUrl(url) ?? ''}
+                            components={{
+                              a: ({ href, children, node: _node, ...props }) => {
+                                const safeHref = href ? transformMarkdownUrl(href) : null
+                                if (!safeHref) {
+                                  return <span>{children}</span>
+                                }
+                                const isExternal = /^[a-zA-Z][a-zA-Z\d+.-]*:/.test(safeHref)
+                                return (
+                                  <a
+                                    href={safeHref}
+                                    {...(isExternal
+                                      ? { target: '_blank', rel: 'noopener noreferrer' }
+                                      : {})}
+                                    {...props}
+                                  >
+                                    {children}
+                                  </a>
+                                )
+                              },
+                            }}
+                          >
+                            {text}
+                          </ReactMarkdown>
+                        </div>
                       )}
                     </div>
                   )}
@@ -576,7 +601,10 @@ export default function AMAPage() {
                   <button
                     key={suggestion}
                     type="button"
-                    onClick={() => void submitText(suggestion)}
+                    onClick={() => {
+                      triggerWake()
+                      void submitText(suggestion)
+                    }}
                     className="rounded border border-border/30 px-2 py-1 text-left text-xs text-muted-foreground transition-colors hover:border-border hover:text-foreground"
                   >
                     {suggestion}
@@ -590,7 +618,10 @@ export default function AMAPage() {
                   <button
                     key={suggestion}
                     type="button"
-                    onClick={() => void submitText(suggestion)}
+                    onClick={() => {
+                      triggerWake()
+                      void submitText(suggestion)
+                    }}
                     className="rounded border border-border/30 px-2 py-1 text-left text-xs text-muted-foreground transition-colors hover:border-border hover:text-foreground"
                   >
                     {suggestion}
@@ -614,7 +645,11 @@ export default function AMAPage() {
                   aria-label="Ask a question"
                   type="text"
                   value={input}
-                  onChange={(e) => setInput(e.target.value)}
+                  onFocus={triggerWake}
+                  onChange={(e) => {
+                    triggerWake()
+                    setInput(e.target.value)
+                  }}
                   className="terminal-input flex-1 font-mono"
                   disabled={isLoading}
                 />

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { get as getBlob } from '@vercel/blob'
+import { BLOB_REQUEST_TIMEOUT_MS } from '@/lib/blob-utils'
 import {
   clearResumeContextCache,
   getResumeContextFromBlob,
@@ -53,6 +54,7 @@ describe('getResumeContextFromBlob', () => {
     expect(getBlobMock).toHaveBeenCalledWith('resume/private-latest.md', {
       access: 'private',
       useCache: false,
+      abortSignal: expect.any(AbortSignal),
     })
     expect(warnSpy).toHaveBeenCalledWith(
       JSON.stringify({
@@ -78,7 +80,8 @@ describe('getResumeContextFromBlob', () => {
     })
   })
 
-  it('returns parsed blob content when available and passes useCache: false', async () => {
+  it('returns parsed blob content when available and passes useCache: false and abortSignal', async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout')
     process.env.BLOB_RESUME_PATH = 'resume/latest.md'
     getBlobMock.mockResolvedValueOnce({
       statusCode: 200,
@@ -87,9 +90,11 @@ describe('getResumeContextFromBlob', () => {
 
     const result = await getResumeContextFromBlob()
 
+    expect(timeoutSpy).toHaveBeenCalledWith(BLOB_REQUEST_TIMEOUT_MS)
     expect(getBlobMock).toHaveBeenCalledWith('resume/latest.md', {
       access: 'private',
       useCache: false,
+      abortSignal: expect.any(AbortSignal),
     })
     expect(result).toEqual({
       available: true,
@@ -124,6 +129,77 @@ describe('getResumeContextFromBlob', () => {
     const third = await getResumeContextFromBlob()
     expect(third.content).toBe('Refreshed resume')
     expect(getBlobMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('coalesces concurrent in-flight resume fetches and retries cleanly after a failure', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    process.env.BLOB_RESUME_PATH = 'resume/latest.md'
+
+    let resolveFetch: ((value: Awaited<ReturnType<typeof getBlob>>) => void) | undefined
+    getBlobMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFetch = resolve
+        }),
+    )
+
+    const firstPromise = getResumeContextFromBlob()
+    const secondPromise = getResumeContextFromBlob()
+
+    expect(getBlobMock).toHaveBeenCalledTimes(1)
+
+    resolveFetch?.({
+      statusCode: 200,
+      stream: new Response('Coalesced resume').body,
+    } as Awaited<ReturnType<typeof getBlob>>)
+
+    const [first, second] = await Promise.all([firstPromise, secondPromise])
+    expect(first).toEqual({
+      available: true,
+      source: 'blob',
+      content: 'Coalesced resume',
+    })
+    expect(second).toEqual(first)
+
+    clearResumeContextCache()
+
+    let rejectFetch: ((reason: unknown) => void) | undefined
+    getBlobMock
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectFetch = reject
+          }),
+      )
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        stream: new Response('Recovered resume').body,
+      } as Awaited<ReturnType<typeof getBlob>>)
+
+    const failedOne = getResumeContextFromBlob()
+    const failedTwo = getResumeContextFromBlob()
+    expect(getBlobMock).toHaveBeenCalledTimes(2)
+
+    rejectFetch?.(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+
+    const [failedResultOne, failedResultTwo] = await Promise.all([failedOne, failedTwo])
+    expect(failedResultOne.source).toBe('blob_fetch_failed')
+    expect(failedResultTwo.source).toBe('blob_fetch_failed')
+    expect(warnSpy).toHaveBeenCalledWith(
+      JSON.stringify({
+        event: 'ama_resume_blob_fetch_failed',
+        errorName: 'TimeoutError',
+        errorCode: null,
+      }),
+    )
+
+    const recovered = await getResumeContextFromBlob()
+    expect(getBlobMock).toHaveBeenCalledTimes(3)
+    expect(recovered).toEqual({
+      available: true,
+      source: 'blob',
+      content: 'Recovered resume',
+    })
   })
 
   it('rejects oversized resume blobs with a sanitized warning', async () => {

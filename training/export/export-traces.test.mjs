@@ -3,7 +3,15 @@ import test from 'node:test'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { buildDataset, digest, questionHash, resolveRows, writeSnapshot } from './export-traces.mjs'
+import {
+  buildDataset,
+  digest,
+  questionHash,
+  resolveRows,
+  snapshotOnline,
+  verify,
+  writeSnapshot,
+} from './export-traces.mjs'
 
 const prompt = (version) => ({
   version,
@@ -246,4 +254,173 @@ test('branch resolution precedes eligibility and chooses the embedded regenerati
   assert.equal(report.exclusion_counts.superseded_branch, 1)
   const exported = readFileSync(path.join(config.outDir, 'ama-traces-qwen.jsonl'), 'utf8').trim()
   assert.equal(JSON.parse(exported).trace_id, 'c')
+})
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const formatSql = (strings, values) =>
+  strings.reduce((acc, part, idx) => acc + part + (idx < values.length ? `$${idx + 1}` : ''), '')
+
+test('snapshotOnline paginates with UUID cursors, omits cursor on page 1, and batches prompt versions', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'ama-snapshot-'))
+  const outDir = path.join(dir, 'snapshot')
+  const uuids = [
+    '00000000-0000-0000-0000-000000000000',
+    '11111111-1111-4111-8111-111111111111',
+    '22222222-2222-4222-8222-222222222222',
+    '33333333-3333-4333-8333-333333333333',
+  ]
+  const dbRows = [
+    row(uuids[0], { system_prompt_version: 'v2' }),
+    row(uuids[1], { system_prompt_version: 'v1' }),
+    row(uuids[2], { system_prompt_version: 'v2' }),
+    row(uuids[3], { system_prompt_version: 'v3' }),
+  ]
+  const dbPrompts = { v1: prompt('v1'), v2: prompt('v2'), v3: prompt('v3') }
+  const calls = []
+
+  const sql = async (strings, ...values) => {
+    const text = formatSql(strings, values)
+    calls.push({ text, values })
+    if (text.includes('FROM public.ama_traces')) {
+      if (text.includes('id >')) {
+        const cursor = values[2]
+        assert.match(cursor, UUID_PATTERN, 'cursor must be a valid UUID, never an empty string')
+        return dbRows.filter((r) => r.id > cursor).slice(0, 2)
+      }
+      return dbRows.slice(0, 2)
+    }
+    if (text.includes('FROM public.ama_prompt_versions')) {
+      assert.match(text, /WHERE version = ANY\(\$1\)/)
+      assert.ok(Array.isArray(values[0]))
+      // Return prompts out of order to verify deterministic manifest key order.
+      return [...values[0]].reverse().map((v) => dbPrompts[v])
+    }
+    throw new Error(`unexpected query: ${text}`)
+  }
+
+  const prevLike = process.env.TRACE_ID_LIKE
+  const prevNotLike = process.env.TRACE_ID_NOT_LIKE
+  delete process.env.TRACE_ID_LIKE
+  delete process.env.TRACE_ID_NOT_LIKE
+  let manifest
+  try {
+    manifest = await snapshotOnline(outDir, { sql })
+  } finally {
+    if (prevLike !== undefined) process.env.TRACE_ID_LIKE = prevLike
+    if (prevNotLike !== undefined) process.env.TRACE_ID_NOT_LIKE = prevNotLike
+  }
+  verify(manifest, 'ama_snapshot')
+  assert.equal(manifest.row_count, 4)
+  assert.deepEqual(manifest.filters, { like: 'synth-%', not_like: 'synth-smoke%' })
+
+  // 3 trace pages (2 rows, 2 rows, 0 rows) + 1 batched prompt query.
+  assert.equal(calls.length, 4)
+  assert.doesNotMatch(calls[0].text, /id >/)
+  assert.deepEqual(calls[0].values, ['synth-%', 'synth-smoke%'])
+  assert.match(calls[1].text, /AND id > \$3::uuid ORDER BY id LIMIT 40/)
+  assert.deepEqual(calls[1].values, ['synth-%', 'synth-smoke%', uuids[1]])
+  assert.match(calls[2].text, /AND id > \$3::uuid ORDER BY id LIMIT 40/)
+  assert.deepEqual(calls[2].values, ['synth-%', 'synth-smoke%', uuids[3]])
+  assert.match(calls[3].text, /FROM public\.ama_prompt_versions WHERE version = ANY\(\$1\)/)
+  assert.deepEqual(calls[3].values, [['v1', 'v2', 'v3']])
+  for (const call of calls) {
+    assert.ok(!call.values.includes(''), 'no query should ever pass an empty string parameter')
+  }
+
+  const exportedRows = readFileSync(path.join(outDir, 'traces.jsonl'), 'utf8')
+    .trim()
+    .split('\n')
+    .map(JSON.parse)
+  assert.deepEqual(
+    exportedRows.map((r) => r.id),
+    uuids,
+  )
+  const exportedPrompts = read(path.join(outDir, 'prompt-manifest.json'))
+  assert.deepEqual(Object.keys(exportedPrompts), ['v1', 'v2', 'v3'])
+  assert.deepEqual(exportedPrompts, dbPrompts)
+  assert.deepEqual(read(path.join(outDir, 'snapshot-manifest.json')), manifest)
+  assert.equal(existsSync(path.join(outDir, 'review-manifest.template.json')), true)
+  assert.equal(existsSync(path.join(outDir, 'policy.template.json')), true)
+})
+
+test('snapshotOnline skips prompt query and fails cleanly on empty trace results', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'ama-snapshot-empty-'))
+  const outDir = path.join(dir, 'snapshot')
+  const calls = []
+
+  const sql = async (strings, ...values) => {
+    const text = formatSql(strings, values)
+    calls.push({ text, values })
+    return []
+  }
+
+  const prevLike = process.env.TRACE_ID_LIKE
+  const prevNotLike = process.env.TRACE_ID_NOT_LIKE
+  delete process.env.TRACE_ID_LIKE
+  delete process.env.TRACE_ID_NOT_LIKE
+  try {
+    await assert.rejects(
+      () => snapshotOnline(outDir, { sql }),
+      /snapshot needs nonempty unique trace IDs/,
+    )
+  } finally {
+    if (prevLike !== undefined) process.env.TRACE_ID_LIKE = prevLike
+    if (prevNotLike !== undefined) process.env.TRACE_ID_NOT_LIKE = prevNotLike
+  }
+  assert.equal(calls.length, 1)
+  assert.match(calls[0].text, /FROM public\.ama_traces/)
+  assert.doesNotMatch(calls[0].text, /id >/)
+  assert.deepEqual(calls[0].values, ['synth-%', 'synth-smoke%'])
+  assert.equal(existsSync(outDir), false)
+})
+
+test('snapshotOnline reports missing prompt versions from batched query and forwards env filters', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'ama-snapshot-missing-prompt-'))
+  const outDir = path.join(dir, 'snapshot')
+  const calls = []
+  const page = [
+    row('11111111-1111-4111-8111-111111111111', { system_prompt_version: 'v1' }),
+    row('22222222-2222-4222-8222-222222222222', { system_prompt_version: 'v2' }),
+  ]
+
+  const sql = async (strings, ...values) => {
+    const text = formatSql(strings, values)
+    calls.push({ text, values })
+    if (text.includes('FROM public.ama_traces')) {
+      return text.includes('id >') ? [] : page
+    }
+    if (text.includes('FROM public.ama_prompt_versions')) {
+      return [prompt('v1')]
+    }
+    throw new Error(`unexpected query: ${text}`)
+  }
+
+  const prevLike = process.env.TRACE_ID_LIKE
+  const prevNotLike = process.env.TRACE_ID_NOT_LIKE
+  process.env.TRACE_ID_LIKE = 'custom-%'
+  process.env.TRACE_ID_NOT_LIKE = 'custom-skip%'
+  try {
+    await assert.rejects(() => snapshotOnline(outDir, { sql }), /missing prompt version v2/)
+  } finally {
+    if (prevLike === undefined) delete process.env.TRACE_ID_LIKE
+    else process.env.TRACE_ID_LIKE = prevLike
+    if (prevNotLike === undefined) delete process.env.TRACE_ID_NOT_LIKE
+    else process.env.TRACE_ID_NOT_LIKE = prevNotLike
+  }
+  assert.equal(calls.length, 3)
+  assert.deepEqual(calls[0].values, ['custom-%', 'custom-skip%'])
+  assert.deepEqual(calls[2].values, [['v1', 'v2']])
+  assert.equal(existsSync(outDir), false)
+})
+
+test('snapshotOnline requires DATABASE_URL when no sql client is injected', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'ama-snapshot-no-db-'))
+  const outDir = path.join(dir, 'snapshot')
+  const prevUrl = process.env.DATABASE_URL
+  delete process.env.DATABASE_URL
+  try {
+    await assert.rejects(() => snapshotOnline(outDir), /DATABASE_URL required/)
+  } finally {
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl
+  }
 })

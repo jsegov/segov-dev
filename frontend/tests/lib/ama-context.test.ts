@@ -1,6 +1,8 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { get as getBlob, list } from '@vercel/blob'
 import {
+  AMA_CONTEXT_BLOB_CACHE_MAX_ENTRIES,
+  AMA_CONTEXT_BLOB_CACHE_TTL_MS,
   AMA_CONTEXT_CACHE_TTL_MS,
   AMA_CONTEXT_UNAVAILABLE_MESSAGE,
   clearAmaContextCache,
@@ -8,6 +10,7 @@ import {
   searchPersonalContextFromBlob,
   searchWorkContextFromBlob,
 } from '@/lib/ama-context'
+import { BLOB_REQUEST_TIMEOUT_MS } from '@/lib/blob-utils'
 
 vi.mock('@vercel/blob', () => ({
   get: vi.fn(),
@@ -102,16 +105,26 @@ describe.each(cases)('$label context search', ({ fn, prefix }) => {
 
     const result = await fn('Tell me about architecture retrieval')
 
-    expect(listBlobMock).toHaveBeenNthCalledWith(1, { prefix, cursor: undefined })
-    expect(listBlobMock).toHaveBeenNthCalledWith(2, { prefix, cursor: 'page-2' })
+    expect(listBlobMock).toHaveBeenNthCalledWith(1, {
+      prefix,
+      cursor: undefined,
+      abortSignal: expect.any(AbortSignal),
+    })
+    expect(listBlobMock).toHaveBeenNthCalledWith(2, {
+      prefix,
+      cursor: 'page-2',
+      abortSignal: expect.any(AbortSignal),
+    })
     expect(getBlobMock).toHaveBeenCalledTimes(3)
     expect(getBlobMock).toHaveBeenCalledWith(`${prefix}design-doc.md`, {
       access: 'private',
       useCache: false,
+      abortSignal: expect.any(AbortSignal),
     })
     expect(getBlobMock).toHaveBeenCalledWith(`${prefix}projects/autoresearch.MDX`, {
       access: 'private',
       useCache: false,
+      abortSignal: expect.any(AbortSignal),
     })
     expect(result.available).toBe(true)
     expect(result.source).toBe('blob')
@@ -330,6 +343,7 @@ describe.each(cases)('$label context search', ({ fn, prefix }) => {
     expect(getBlobMock).toHaveBeenCalledWith(`${prefix}normal-doc.md`, {
       access: 'private',
       useCache: false,
+      abortSignal: expect.any(AbortSignal),
     })
     expect(consoleWarnMock).toHaveBeenCalledWith(
       expect.stringContaining('"event":"ama_context_blob_skipped_too_large"'),
@@ -431,5 +445,186 @@ describe.each(cases)('$label context search', ({ fn, prefix }) => {
     )
     expect(JSON.stringify(consoleErrorMock.mock.calls)).not.toContain('confidential-customer.md')
     expect(JSON.stringify(consoleErrorMock.mock.calls)).not.toContain('secret token leaked')
+  })
+
+  it('keeps unchanged versioned blobs cached for 30 minutes across list refreshes', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))
+
+    const unchangedBlob = createListBlob(`${prefix}stable-doc.md`, undefined, {
+      etag: 'stable-etag',
+    })
+    listBlobMock.mockResolvedValue({
+      blobs: [unchangedBlob],
+      hasMore: false,
+    })
+    getBlobMock
+      .mockResolvedValueOnce(createBlobResponse('Stable scheduler architecture note.'))
+      .mockResolvedValueOnce(createBlobResponse('Reloaded scheduler architecture note.'))
+
+    const first = await fn('scheduler')
+    expect(first.content).toContain('Stable scheduler architecture note.')
+    expect(listBlobMock).toHaveBeenCalledTimes(1)
+    expect(getBlobMock).toHaveBeenCalledTimes(1)
+
+    vi.advanceTimersByTime(AMA_CONTEXT_CACHE_TTL_MS + 1)
+
+    const second = await fn('scheduler')
+    expect(second.content).toContain('Stable scheduler architecture note.')
+    expect(listBlobMock).toHaveBeenCalledTimes(2)
+    expect(getBlobMock).toHaveBeenCalledTimes(1)
+
+    vi.advanceTimersByTime(AMA_CONTEXT_BLOB_CACHE_TTL_MS)
+
+    const third = await fn('scheduler')
+    expect(third.content).toContain('Reloaded scheduler architecture note.')
+    expect(listBlobMock).toHaveBeenCalledTimes(3)
+    expect(getBlobMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('evicts least-recently-used blobCache entries once AMA_CONTEXT_BLOB_CACHE_MAX_ENTRIES is exceeded', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))
+
+    const makeDoc = (index: number) =>
+      createListBlob(`${prefix}lru-${String(index).padStart(2, '0')}.md`, undefined, {
+        etag: `etag-${index}`,
+      })
+    const batch1 = Array.from({ length: 25 }, (_, i) => makeDoc(i))
+    const batch2 = Array.from({ length: 25 }, (_, i) => makeDoc(i + 25))
+    const batch3 = Array.from({ length: AMA_CONTEXT_BLOB_CACHE_MAX_ENTRIES - 50 }, (_, i) =>
+      makeDoc(i + 50),
+    )
+
+    listBlobMock
+      .mockResolvedValueOnce({ blobs: batch1, hasMore: false })
+      .mockResolvedValueOnce({ blobs: batch2, hasMore: false })
+      .mockResolvedValueOnce({ blobs: batch3, hasMore: false })
+      .mockResolvedValueOnce({ blobs: [makeDoc(0)], hasMore: false })
+      .mockResolvedValueOnce({
+        blobs: [makeDoc(AMA_CONTEXT_BLOB_CACHE_MAX_ENTRIES)],
+        hasMore: false,
+      })
+      .mockResolvedValueOnce({ blobs: [makeDoc(0), makeDoc(1)], hasMore: false })
+
+    getBlobMock.mockImplementation(async (pathname) =>
+      createBlobResponse(`scheduler details for ${pathname}`),
+    )
+
+    await fn('scheduler')
+    vi.advanceTimersByTime(AMA_CONTEXT_CACHE_TTL_MS + 1)
+    await fn('scheduler')
+    vi.advanceTimersByTime(AMA_CONTEXT_CACHE_TTL_MS + 1)
+    await fn('scheduler')
+    expect(getBlobMock).toHaveBeenCalledTimes(AMA_CONTEXT_BLOB_CACHE_MAX_ENTRIES)
+
+    // Access entry 0 so it becomes most-recently-used; entry 1 is now least-recently-used.
+    vi.advanceTimersByTime(AMA_CONTEXT_CACHE_TTL_MS + 1)
+    await fn('scheduler')
+    expect(getBlobMock).toHaveBeenCalledTimes(AMA_CONTEXT_BLOB_CACHE_MAX_ENTRIES)
+
+    // Inserting entry 64 must evict entry 1 (LRU), not entry 0.
+    vi.advanceTimersByTime(AMA_CONTEXT_CACHE_TTL_MS + 1)
+    await fn('scheduler')
+    expect(getBlobMock).toHaveBeenCalledTimes(AMA_CONTEXT_BLOB_CACHE_MAX_ENTRIES + 1)
+
+    vi.advanceTimersByTime(AMA_CONTEXT_CACHE_TTL_MS + 1)
+    getBlobMock.mockClear()
+    await fn('scheduler')
+
+    expect(getBlobMock).toHaveBeenCalledTimes(1)
+    expect(getBlobMock).toHaveBeenCalledWith(`${prefix}lru-01.md`, {
+      access: 'private',
+      useCache: false,
+      abortSignal: expect.any(AbortSignal),
+    })
+  })
+
+  it('coalesces concurrent in-flight list and blob requests and retries cleanly after timeout failures', async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout')
+    try {
+      let resolveList: ((value: Awaited<ReturnType<typeof list>>) => void) | undefined
+      let resolveBlob: ((value: Awaited<ReturnType<typeof getBlob>>) => void) | undefined
+
+      listBlobMock.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveList = resolve
+          }),
+      )
+      getBlobMock.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveBlob = resolve
+          }),
+      )
+
+      const firstPromise = fn('scheduler')
+      const secondPromise = fn('architecture')
+
+      expect(listBlobMock).toHaveBeenCalledTimes(1)
+
+      resolveList?.({
+        blobs: [createListBlob(`${prefix}coalesced.md`)],
+        hasMore: false,
+      })
+
+      await vi.waitFor(() => {
+        expect(getBlobMock).toHaveBeenCalledTimes(1)
+      })
+
+      resolveBlob?.(createBlobResponse('Coalesced scheduler architecture details.'))
+
+      const [first, second] = await Promise.all([firstPromise, secondPromise])
+      expect(first.available).toBe(true)
+      expect(second.available).toBe(true)
+      expect(listBlobMock).toHaveBeenCalledTimes(1)
+      expect(getBlobMock).toHaveBeenCalledTimes(1)
+      expect(timeoutSpy).toHaveBeenCalledWith(BLOB_REQUEST_TIMEOUT_MS)
+
+      // Verify in-flight maps clean up after a timeout rejection so a retry succeeds.
+      clearAmaContextCache()
+      let rejectBlob: ((reason: unknown) => void) | undefined
+      listBlobMock.mockResolvedValue({
+        blobs: [createListBlob(`${prefix}timeout-doc.md`)],
+        hasMore: false,
+      })
+      getBlobMock
+        .mockImplementationOnce(
+          () =>
+            new Promise((_, reject) => {
+              rejectBlob = reject
+            }),
+        )
+        .mockResolvedValueOnce(createBlobResponse('Recovered scheduler details.'))
+
+      const failingOne = fn('scheduler')
+      const failingTwo = fn('scheduler')
+
+      await vi.waitFor(() => {
+        expect(getBlobMock).toHaveBeenCalledTimes(2)
+      })
+
+      rejectBlob?.(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+
+      const [failedOne, failedTwo] = await Promise.all([failingOne, failingTwo])
+      expect(failedOne.source).toBe('blob_fetch_failed')
+      expect(failedTwo.source).toBe('blob_fetch_failed')
+      expect(consoleErrorMock).toHaveBeenCalledWith(
+        JSON.stringify({
+          event: 'ama_context_blob_fetch_failed',
+          prefix,
+          errorName: 'TimeoutError',
+          errorCode: null,
+        }),
+      )
+
+      const recovered = await fn('scheduler')
+      expect(getBlobMock).toHaveBeenCalledTimes(3)
+      expect(recovered.available).toBe(true)
+      expect(recovered.content).toContain('Recovered scheduler details.')
+    } finally {
+      timeoutSpy.mockRestore()
+    }
   })
 })

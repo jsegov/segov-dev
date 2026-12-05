@@ -5,6 +5,8 @@ import {
   getCareerEntries,
   getProjects,
   getPublicSiteContent,
+  SITE_CONTENT_CACHE_TAG,
+  SITE_CONTENT_REVALIDATE_SECONDS,
   type SiteContent,
 } from '@/lib/content'
 
@@ -46,6 +48,11 @@ describe('content loaders backed by Edge Config', () => {
     getEdgeConfigMock.mockResolvedValue(siteContentFixture)
   })
 
+  it('exports 5-minute ISR cache metadata for site content', () => {
+    expect(SITE_CONTENT_REVALIDATE_SECONDS).toBe(300)
+    expect(SITE_CONTENT_CACHE_TAG).toBe('site-content')
+  })
+
   it('returns about content from the siteContent payload', async () => {
     await expect(getAboutMe()).resolves.toEqual(siteContentFixture.about)
     expect(getEdgeConfigMock).toHaveBeenCalledWith('siteContent')
@@ -63,9 +70,14 @@ describe('content loaders backed by Edge Config', () => {
     await expect(getPublicSiteContent()).resolves.toEqual(siteContentFixture)
   })
 
-  it('throws when EDGE_CONFIG is missing', async () => {
+  it('throws when EDGE_CONFIG is missing or blank', async () => {
     delete process.env.EDGE_CONFIG
 
+    await expect(getAboutMe()).rejects.toThrow(
+      'EDGE_CONFIG env var is required to load site content',
+    )
+
+    process.env.EDGE_CONFIG = '   '
     await expect(getAboutMe()).rejects.toThrow(
       'EDGE_CONFIG env var is required to load site content',
     )
@@ -92,5 +104,41 @@ describe('content loaders backed by Edge Config', () => {
     })
 
     await expect(getAboutMe()).rejects.toThrow('Edge Config key "siteContent" has invalid shape')
+  })
+
+  it('registers unstable_cache with 300s revalidate and site-content tag and propagates transient errors without caching them', async () => {
+    vi.resetModules()
+
+    const unstableCacheMock = vi.fn(
+      <T extends (...args: unknown[]) => Promise<unknown>>(fn: T) => fn,
+    )
+    const isolatedEdgeConfigGetMock = vi.fn()
+
+    vi.doMock('next/cache', () => ({
+      unstable_cache: unstableCacheMock,
+    }))
+    vi.doMock('@vercel/edge-config', () => ({
+      get: isolatedEdgeConfigGetMock,
+    }))
+
+    try {
+      const contentModule = await import('@/lib/content')
+
+      expect(unstableCacheMock).toHaveBeenCalledWith(expect.any(Function), ['site-content'], {
+        revalidate: 300,
+        tags: ['site-content'],
+      })
+
+      isolatedEdgeConfigGetMock.mockRejectedValueOnce(new Error('edge config 503'))
+      await expect(contentModule.getPublicSiteContent()).rejects.toThrow('edge config 503')
+
+      isolatedEdgeConfigGetMock.mockResolvedValueOnce(siteContentFixture)
+      await expect(contentModule.getPublicSiteContent()).resolves.toEqual(siteContentFixture)
+      expect(isolatedEdgeConfigGetMock).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.doUnmock('next/cache')
+      vi.doUnmock('@vercel/edge-config')
+      vi.resetModules()
+    }
   })
 })

@@ -1,6 +1,4 @@
 import React from 'react'
-import type { ComponentProps } from 'react'
-import type * as StreamdownModule from 'streamdown'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import AMAPage from '@/app/ama/page'
@@ -11,7 +9,6 @@ const {
   sendMessageMock,
   setMessagesMock,
   stopMock,
-  streamdownModes,
   toastMock,
   useChatMock,
 } = vi.hoisted(() => ({
@@ -20,7 +17,6 @@ const {
   sendMessageMock: vi.fn(),
   setMessagesMock: vi.fn(),
   stopMock: vi.fn(),
-  streamdownModes: [] as Array<'static' | 'streaming' | undefined>,
   toastMock: vi.fn(),
   useChatMock: vi.fn(),
 }))
@@ -28,19 +24,6 @@ const {
 vi.mock('@ai-sdk/react', () => ({
   useChat: useChatMock,
 }))
-
-vi.mock('streamdown', async (importOriginal) => {
-  const actual = await importOriginal<typeof StreamdownModule>()
-  const { createElement } = await import('react')
-
-  return {
-    ...actual,
-    Streamdown: (props: ComponentProps<typeof actual.Streamdown>) => {
-      streamdownModes.push(props.mode)
-      return createElement(actual.Streamdown, props)
-    },
-  }
-})
 
 vi.mock('@/components/navbar', () => ({
   Navbar: () => <div data-testid="navbar" />,
@@ -59,7 +42,6 @@ describe('AMA page', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     globalThis.fetch = vi.fn().mockResolvedValue(new Response(null, { status: 200 }))
-    streamdownModes.length = 0
     const storage = new Map<string, string>()
     Object.defineProperty(window, 'localStorage', {
       value: {
@@ -100,14 +82,17 @@ describe('AMA page', () => {
   })
 
   it('renders completed assistant output in static mode', () => {
-    render(<AMAPage />)
+    const { container } = render(<AMAPage />)
     expect(
       screen.getByText(
         'Error: Query outside permitted scope. This terminal only responds to questions about me, Jonathan Segovia.',
       ),
     ).toBeInTheDocument()
-    expect(streamdownModes).toContain('static')
-    expect(streamdownModes).not.toContain('streaming')
+    const markdownBlocks = Array.from(container.querySelectorAll('.ama-markdown'))
+    expect(markdownBlocks.length).toBeGreaterThan(0)
+    expect(markdownBlocks.every((block) => block.getAttribute('data-streaming') === 'false')).toBe(
+      true,
+    )
   })
 
   it('throttles streamed chat updates to protect React from large SSE chunks', () => {
@@ -116,7 +101,7 @@ describe('AMA page', () => {
     expect(useChatMock).toHaveBeenCalledWith(expect.objectContaining({ experimental_throttle: 50 }))
   })
 
-  it('uses Streamdown streaming mode only for the active assistant response', () => {
+  it('marks only the active assistant response as streaming', () => {
     useChatMock.mockReturnValue({
       status: 'streaming',
       error: undefined,
@@ -127,6 +112,11 @@ describe('AMA page', () => {
       stop: stopMock,
       messages: [
         {
+          id: 'assistant-0',
+          role: 'assistant',
+          parts: [{ type: 'text', text: 'Completed response' }],
+        },
+        {
           id: 'assistant-1',
           role: 'assistant',
           parts: [{ type: 'text', text: 'Streaming response' }],
@@ -134,9 +124,12 @@ describe('AMA page', () => {
       ],
     })
 
-    render(<AMAPage />)
+    const { container } = render(<AMAPage />)
 
-    expect(streamdownModes).toContain('streaming')
+    const markdownBlocks = Array.from(container.querySelectorAll('.ama-markdown'))
+    expect(markdownBlocks).toHaveLength(2)
+    expect(markdownBlocks[0]).toHaveAttribute('data-streaming', 'false')
+    expect(markdownBlocks[1]).toHaveAttribute('data-streaming', 'true')
   })
 
   it('logs only sanitized client stream diagnostics', () => {
@@ -374,11 +367,11 @@ describe('AMA page', () => {
 
     expect(screen.getByRole('heading', { level: 2, name: 'Career' })).toBeInTheDocument()
     expect(screen.queryByText('## Career')).not.toBeInTheDocument()
-    expect(screen.getByText('AI tools').closest('[data-streamdown="strong"]')).toBeInTheDocument()
+    expect(screen.getByText('AI tools').closest('strong')).toBeInTheDocument()
     expect(screen.queryByText('**AI tools**')).not.toBeInTheDocument()
   })
 
-  it('strips assistant markdown images and blocks unsafe link hrefs', () => {
+  it('strips assistant markdown images, skips raw HTML, blocks unsafe hrefs, and sets external link attributes', () => {
     useChatMock.mockReturnValue({
       status: 'ready',
       error: undefined,
@@ -394,7 +387,7 @@ describe('AMA page', () => {
           parts: [
             {
               type: 'text',
-              text: '![private](https://example.com/private.png)\n\n[bad link](javascript:alert(1))',
+              text: '![private](https://example.com/private.png)\n\n<span data-testid="raw-html">raw</span>\n\n[bad link](javascript:alert(1))\n\n[GitHub](https://github.com/jsegov)\n\n[Career](/career)',
             },
           ],
         },
@@ -404,8 +397,16 @@ describe('AMA page', () => {
     render(<AMAPage />)
 
     expect(screen.queryByRole('img', { name: 'private' })).not.toBeInTheDocument()
+    expect(screen.queryByTestId('raw-html')).not.toBeInTheDocument()
     const unsafeAnchor = screen.getByText(/bad link/).closest('a')
-    expect(unsafeAnchor?.getAttribute('href') ?? '').not.toMatch(/^javascript:/i)
+    expect(unsafeAnchor).toBeNull()
+    const externalAnchor = screen.getByRole('link', { name: 'GitHub' })
+    expect(externalAnchor).toHaveAttribute('href', 'https://github.com/jsegov')
+    expect(externalAnchor).toHaveAttribute('target', '_blank')
+    expect(externalAnchor).toHaveAttribute('rel', 'noopener noreferrer')
+    const internalAnchor = screen.getByRole('link', { name: 'Career' })
+    expect(internalAnchor).toHaveAttribute('href', '/career')
+    expect(internalAnchor).not.toHaveAttribute('target')
   })
 
   it('submits user prompt through useChat sendMessage and clears input immediately', async () => {
@@ -989,5 +990,72 @@ describe('AMA page', () => {
     expect(
       screen.queryByText('What backend or platform work have you done?'),
     ).not.toBeInTheDocument()
+  })
+
+  it('does not call /api/chat/wake on mount and wakes at most once after input focus and typing', () => {
+    const fetchMock = vi.mocked(globalThis.fetch)
+
+    render(<AMAPage />)
+
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    fireEvent.focus(input)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledWith('/api/chat/wake', { method: 'POST' })
+
+    fireEvent.focus(input)
+    fireEvent.change(input, { target: { value: 'Tell me about your career' } })
+    fireEvent.change(input, { target: { value: 'Tell me about your career?' } })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('wakes once on first input change even without a prior focus event', () => {
+    const fetchMock = vi.mocked(globalThis.fetch)
+
+    render(<AMAPage />)
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    fireEvent.change(input, { target: { value: 'Hi' } })
+    fireEvent.change(input, { target: { value: 'Hi there' } })
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledWith('/api/chat/wake', { method: 'POST' })
+  })
+
+  it('wakes once when clicking a suggested prompt and does not re-wake on later input focus', () => {
+    const fetchMock = vi.mocked(globalThis.fetch)
+    useChatMock.mockReturnValue({
+      status: 'ready',
+      error: undefined,
+      clearError: clearErrorMock,
+      regenerate: regenerateMock,
+      sendMessage: sendMessageMock,
+      setMessages: setMessagesMock,
+      stop: stopMock,
+      messages: [
+        {
+          id: 'initial',
+          role: 'assistant',
+          parts: [
+            {
+              type: 'text',
+              text: 'segov@terminal:~$ ./ama \nAsk me anything about my work and projects.',
+            },
+          ],
+        },
+      ],
+    })
+
+    render(<AMAPage />)
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByText('Tell me about your career'))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledWith('/api/chat/wake', { method: 'POST' })
+
+    fireEvent.focus(screen.getByRole('textbox', { name: 'Ask a question' }))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 })

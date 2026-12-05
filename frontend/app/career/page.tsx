@@ -1,5 +1,4 @@
 import type { Metadata } from 'next'
-import { connection } from 'next/server'
 import { Navbar } from '@/components/navbar'
 import { getCareerEntries, type CareerEntry } from '@/lib/content'
 
@@ -18,9 +17,9 @@ export const metadata: Metadata = {
   description: 'Professional journey and experience of Jonathan Segovia',
 }
 
-export default async function CareerPage() {
-  await connection()
+export const revalidate = 300
 
+export default async function CareerPage() {
   let careerEntries: CareerEntry[] = []
   let error = null
 

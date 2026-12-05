@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { get as getBlob, list } from '@vercel/blob'
 import { get as getEdgeConfig } from '@vercel/edge-config'
@@ -252,6 +253,24 @@ function createListBlob(pathname: string) {
   }
 }
 
+function createChatRequest(
+  body: unknown,
+  options: {
+    url?: string
+    headers?: HeadersInit
+  } = {},
+) {
+  const headers = new Headers(options.headers)
+  if (!headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
+  return new Request(options.url ?? 'http://localhost/api/chat', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  })
+}
+
 describe('/api/chat route', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -263,6 +282,8 @@ describe('/api/chat route', () => {
     delete process.env.AMA_INFERENCE_BASE_URL
     delete process.env.AMA_DEPLOYMENT_MODEL
     delete process.env.AMA_INFERENCE_HEADERS
+    delete process.env.VERCEL_ENV
+    delete process.env.AMA_SYNTH_TRACE_SECRET
     process.env.EDGE_CONFIG = 'https://edge-config.example'
     getEdgeConfigMock.mockResolvedValue({
       about: {
@@ -292,17 +313,14 @@ describe('/api/chat route', () => {
 
   it('returns stream response for valid messages payload', async () => {
     const { POST } = await import('@/app/api/chat/route')
-    const request = new Request('http://localhost/api/chat', {
-      method: 'POST',
-      body: JSON.stringify({
-        messages: [
-          {
-            id: '1',
-            role: 'user',
-            parts: [{ type: 'text', text: 'Hello' }],
-          },
-        ],
-      }),
+    const request = createChatRequest({
+      messages: [
+        {
+          id: '1',
+          role: 'user',
+          parts: [{ type: 'text', text: 'Hello' }],
+        },
+      ],
     })
 
     const response = await POST(request)
@@ -338,11 +356,8 @@ describe('/api/chat route', () => {
     const { POST } = await import('@/app/api/chat/route')
 
     const response = await POST(
-      new Request('http://localhost/api/chat', {
-        method: 'POST',
-        body: JSON.stringify({
-          messages: [{ id: 'invalid', role: 'user', parts: [{ type: 'text', text: 'Hello' }] }],
-        }),
+      createChatRequest({
+        messages: [{ id: 'invalid', role: 'user', parts: [{ type: 'text', text: 'Hello' }] }],
       }),
     )
 
@@ -360,11 +375,8 @@ describe('/api/chat route', () => {
     const { POST } = await import('@/app/api/chat/route')
 
     const response = await POST(
-      new Request('http://localhost/api/chat', {
-        method: 'POST',
-        body: JSON.stringify({
-          messages: [{ id: '1', role: 'user', parts: [{ type: 'text', text: 'Hello' }] }],
-        }),
+      createChatRequest({
+        messages: [{ id: '1', role: 'user', parts: [{ type: 'text', text: 'Hello' }] }],
       }),
     )
 
@@ -380,11 +392,8 @@ describe('/api/chat route', () => {
     process.env.AMA_DEPLOYMENT_MODEL = 'ama'
     waitForAmaInferenceEndpointMock.mockResolvedValueOnce('warmed')
     const { POST } = await import('@/app/api/chat/route')
-    const request = new Request('http://localhost/api/chat', {
-      method: 'POST',
-      body: JSON.stringify({
-        messages: [{ id: '1', role: 'user', parts: [{ type: 'text', text: 'Hello' }] }],
-      }),
+    const request = createChatRequest({
+      messages: [{ id: '1', role: 'user', parts: [{ type: 'text', text: 'Hello' }] }],
     })
 
     const response = await POST(request)
@@ -409,11 +418,8 @@ describe('/api/chat route', () => {
     const { POST } = await import('@/app/api/chat/route')
 
     const response = await POST(
-      new Request('http://localhost/api/chat', {
-        method: 'POST',
-        body: JSON.stringify({
-          messages: [{ id: '1', role: 'user', parts: [{ type: 'text', text: 'Hello' }] }],
-        }),
+      createChatRequest({
+        messages: [{ id: '1', role: 'user', parts: [{ type: 'text', text: 'Hello' }] }],
       }),
     )
 
@@ -430,17 +436,14 @@ describe('/api/chat route', () => {
     const { POST } = await import('@/app/api/chat/route')
 
     await POST(
-      new Request('http://localhost/api/chat', {
-        method: 'POST',
-        body: JSON.stringify({
-          messages: [
-            {
-              id: 'conversation-user',
-              role: 'user',
-              parts: [{ type: 'text', text: 'Hello' }],
-            },
-          ],
-        }),
+      createChatRequest({
+        messages: [
+          {
+            id: 'conversation-user',
+            role: 'user',
+            parts: [{ type: 'text', text: 'Hello' }],
+          },
+        ],
       }),
     )
 
@@ -517,19 +520,16 @@ describe('/api/chat route', () => {
     const { POST } = await import('@/app/api/chat/route')
 
     const response = await POST(
-      new Request('http://localhost/api/chat', {
-        method: 'POST',
-        body: JSON.stringify({
-          id: 'chat-id',
-          trigger: 'submit-message',
-          messages: [
-            {
-              id: 'conversation-user',
-              role: 'user',
-              parts: [{ type: 'text', text: 'TRACE_COMPLETE' }],
-            },
-          ],
-        }),
+      createChatRequest({
+        id: 'chat-id',
+        trigger: 'submit-message',
+        messages: [
+          {
+            id: 'conversation-user',
+            role: 'user',
+            parts: [{ type: 'text', text: 'TRACE_COMPLETE' }],
+          },
+        ],
       }),
     )
 
@@ -578,17 +578,14 @@ describe('/api/chat route', () => {
     const { POST } = await import('@/app/api/chat/route')
 
     const response = await POST(
-      new Request('http://localhost/api/chat', {
-        method: 'POST',
-        body: JSON.stringify({
-          messages: [
-            {
-              id: 'conversation-user',
-              role: 'user',
-              parts: [{ type: 'text', text: 'TRACE_STREAM_ERROR' }],
-            },
-          ],
-        }),
+      createChatRequest({
+        messages: [
+          {
+            id: 'conversation-user',
+            role: 'user',
+            parts: [{ type: 'text', text: 'TRACE_STREAM_ERROR' }],
+          },
+        ],
       }),
     )
 
@@ -616,18 +613,8 @@ describe('/api/chat route', () => {
       ],
     }
 
-    await POST(
-      new Request('http://localhost/api/chat', {
-        method: 'POST',
-        body: JSON.stringify(requestBody),
-      }),
-    )
-    await POST(
-      new Request('http://localhost/api/chat', {
-        method: 'POST',
-        body: JSON.stringify(requestBody),
-      }),
-    )
+    await POST(createChatRequest(requestBody))
+    await POST(createChatRequest(requestBody))
     await Promise.all(afterCallbacks.map((callback) => callback()))
 
     const firstTrace = persistAmaTraceMock.mock.calls[0]?.[0]
@@ -649,17 +636,14 @@ describe('/api/chat route', () => {
     const { POST } = await import('@/app/api/chat/route')
 
     const response = await POST(
-      new Request('http://localhost/api/chat', {
-        method: 'POST',
-        body: JSON.stringify({
-          messages: [
-            {
-              id: '1',
-              role: 'user',
-              parts: [{ type: 'text', text: 'RUN_GET_PUBLIC_SITE_CONTENT_TOOL' }],
-            },
-          ],
-        }),
+      createChatRequest({
+        messages: [
+          {
+            id: '1',
+            role: 'user',
+            parts: [{ type: 'text', text: 'RUN_GET_PUBLIC_SITE_CONTENT_TOOL' }],
+          },
+        ],
       }),
     )
 
@@ -676,17 +660,14 @@ describe('/api/chat route', () => {
     const { POST } = await import('@/app/api/chat/route')
 
     const response = await POST(
-      new Request('http://localhost/api/chat', {
-        method: 'POST',
-        body: JSON.stringify({
-          messages: [
-            {
-              id: '1',
-              role: 'user',
-              parts: [{ type: 'text', text: 'RUN_GET_RESUME_TOOL' }],
-            },
-          ],
-        }),
+      createChatRequest({
+        messages: [
+          {
+            id: '1',
+            role: 'user',
+            parts: [{ type: 'text', text: 'RUN_GET_RESUME_TOOL' }],
+          },
+        ],
       }),
     )
 
@@ -705,17 +686,14 @@ describe('/api/chat route', () => {
     const { POST } = await import('@/app/api/chat/route')
 
     const response = await POST(
-      new Request('http://localhost/api/chat', {
-        method: 'POST',
-        body: JSON.stringify({
-          messages: [
-            {
-              id: '1',
-              role: 'user',
-              parts: [{ type: 'text', text: 'RUN_GET_RESUME_TOOL' }],
-            },
-          ],
-        }),
+      createChatRequest({
+        messages: [
+          {
+            id: '1',
+            role: 'user',
+            parts: [{ type: 'text', text: 'RUN_GET_RESUME_TOOL' }],
+          },
+        ],
       }),
     )
 
@@ -740,22 +718,23 @@ describe('/api/chat route', () => {
     const { POST } = await import('@/app/api/chat/route')
 
     const response = await POST(
-      new Request('http://localhost/api/chat', {
-        method: 'POST',
-        body: JSON.stringify({
-          messages: [
-            {
-              id: '1',
-              role: 'user',
-              parts: [{ type: 'text', text: 'RUN_SEARCH_WORK_CONTEXT_TOOL' }],
-            },
-          ],
-        }),
+      createChatRequest({
+        messages: [
+          {
+            id: '1',
+            role: 'user',
+            parts: [{ type: 'text', text: 'RUN_SEARCH_WORK_CONTEXT_TOOL' }],
+          },
+        ],
       }),
     )
 
     expect(response.status).toBe(200)
-    expect(listBlobMock).toHaveBeenCalledWith({ prefix: 'work/', cursor: undefined })
+    expect(listBlobMock).toHaveBeenCalledWith({
+      prefix: 'work/',
+      cursor: undefined,
+      abortSignal: expect.any(AbortSignal),
+    })
     const result = toolOutputs.at(-1)
     expect(result).toMatchObject({
       available: true,
@@ -781,22 +760,23 @@ describe('/api/chat route', () => {
     const { POST } = await import('@/app/api/chat/route')
 
     const response = await POST(
-      new Request('http://localhost/api/chat', {
-        method: 'POST',
-        body: JSON.stringify({
-          messages: [
-            {
-              id: '1',
-              role: 'user',
-              parts: [{ type: 'text', text: 'RUN_SEARCH_PERSONAL_CONTEXT_TOOL' }],
-            },
-          ],
-        }),
+      createChatRequest({
+        messages: [
+          {
+            id: '1',
+            role: 'user',
+            parts: [{ type: 'text', text: 'RUN_SEARCH_PERSONAL_CONTEXT_TOOL' }],
+          },
+        ],
       }),
     )
 
     expect(response.status).toBe(200)
-    expect(listBlobMock).toHaveBeenCalledWith({ prefix: 'personal/', cursor: undefined })
+    expect(listBlobMock).toHaveBeenCalledWith({
+      prefix: 'personal/',
+      cursor: undefined,
+      abortSignal: expect.any(AbortSignal),
+    })
     const result = toolOutputs.at(-1)
     expect(result).toMatchObject({
       available: true,
@@ -812,12 +792,7 @@ describe('/api/chat route', () => {
   it('returns 400 for invalid payloads', async () => {
     const { POST } = await import('@/app/api/chat/route')
 
-    const response = await POST(
-      new Request('http://localhost/api/chat', {
-        method: 'POST',
-        body: JSON.stringify({}),
-      }),
-    )
+    const response = await POST(createChatRequest({}))
 
     expect(response.status).toBe(400)
     expect(await response.text()).toBe('AMA_ERROR:invalid_request')
@@ -827,16 +802,302 @@ describe('/api/chat route', () => {
     const { POST } = await import('@/app/api/chat/route')
 
     const response = await POST(
-      new Request('http://localhost/api/chat', {
-        method: 'POST',
-        body: JSON.stringify({
-          trigger: 'unknown-trigger',
-          messages: [],
-        }),
+      createChatRequest({
+        trigger: 'unknown-trigger',
+        messages: [],
       }),
     )
 
     expect(response.status).toBe(400)
     expect(await response.text()).toBe('AMA_ERROR:invalid_request')
+  })
+
+  it('returns 415 JSON error when Content-Type is missing or not application/json', async () => {
+    const { POST } = await import('@/app/api/chat/route')
+    const validBody = JSON.stringify({
+      messages: [{ id: '1', role: 'user', parts: [{ type: 'text', text: 'Hello' }] }],
+    })
+
+    const textPlainResponse = await POST(
+      new Request('http://localhost/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: validBody,
+      }),
+    )
+    expect(textPlainResponse.status).toBe(415)
+    expect(textPlainResponse.headers.get('X-Ama-Error-Kind')).toBe('invalid_request')
+    expect(textPlainResponse.headers.get('Cache-Control')).toBe('no-store')
+    expect(await textPlainResponse.json()).toEqual({
+      error: 'Content-Type must be application/json.',
+    })
+
+    const missingHeaderResponse = await POST(
+      new Request('http://localhost/api/chat', {
+        method: 'POST',
+      }),
+    )
+    expect(missingHeaderResponse.status).toBe(415)
+    expect(await missingHeaderResponse.json()).toEqual({
+      error: 'Content-Type must be application/json.',
+    })
+    expect(createAgentUIStreamResponseMock).not.toHaveBeenCalled()
+  })
+
+  it('accepts case-insensitive application/json Content-Type with charset parameters', async () => {
+    const { POST } = await import('@/app/api/chat/route')
+
+    const response = await POST(
+      createChatRequest(
+        {
+          messages: [{ id: '1', role: 'user', parts: [{ type: 'text', text: 'Hello' }] }],
+        },
+        {
+          headers: { 'Content-Type': 'Application/JSON; charset=utf-8' },
+        },
+      ),
+    )
+
+    expect(response.status).toBe(200)
+  })
+
+  it('rejects cross-site browser requests with 403 and accepts matching origins', async () => {
+    const { POST } = await import('@/app/api/chat/route')
+    const validPayload = {
+      messages: [{ id: '1', role: 'user', parts: [{ type: 'text', text: 'Hello' }] }],
+    }
+
+    const crossSiteResponse = await POST(
+      createChatRequest(validPayload, {
+        url: 'https://www.segov.dev/api/chat',
+        headers: { 'Sec-Fetch-Site': 'cross-site' },
+      }),
+    )
+    expect(crossSiteResponse.status).toBe(403)
+    expect(crossSiteResponse.headers.get('Cache-Control')).toBe('no-store')
+    expect(await crossSiteResponse.json()).toEqual({
+      error: 'Cross-site requests are not allowed.',
+    })
+
+    const mismatchedOriginResponse = await POST(
+      createChatRequest(validPayload, {
+        url: 'https://www.segov.dev/api/chat',
+        headers: { Origin: 'https://evil.example' },
+      }),
+    )
+    expect(mismatchedOriginResponse.status).toBe(403)
+    expect(await mismatchedOriginResponse.json()).toEqual({
+      error: 'Cross-site requests are not allowed.',
+    })
+    expect(createAgentUIStreamResponseMock).not.toHaveBeenCalled()
+
+    const forwardedPreviewResponse = await POST(
+      createChatRequest(validPayload, {
+        url: 'http://localhost:3000/api/chat',
+        headers: {
+          Origin: 'https://segov-dev-git-feature.vercel.app',
+          'Sec-Fetch-Site': 'same-origin',
+          'X-Forwarded-Proto': 'https',
+          'X-Forwarded-Host': 'segov-dev-git-feature.vercel.app',
+        },
+      }),
+    )
+    expect(forwardedPreviewResponse.status).toBe(200)
+  })
+
+  it('returns 413 when request body exceeds the 200KB byte limit', async () => {
+    const { POST } = await import('@/app/api/chat/route')
+
+    const declaredOversized = await POST(
+      createChatRequest(
+        {
+          messages: [{ id: '1', role: 'user', parts: [{ type: 'text', text: 'Hello' }] }],
+        },
+        {
+          headers: { 'Content-Length': String(200 * 1024 + 1) },
+        },
+      ),
+    )
+    expect(declaredOversized.status).toBe(413)
+    expect(declaredOversized.headers.get('X-Ama-Error-Kind')).toBe('invalid_request')
+    expect(await declaredOversized.text()).toBe('AMA_ERROR:invalid_request')
+
+    const actualOversized = await POST(
+      createChatRequest({
+        messages: [{ id: '1', role: 'user', parts: [{ type: 'text', text: 'a'.repeat(210_000) }] }],
+      }),
+    )
+    expect(actualOversized.status).toBe(413)
+    expect(actualOversized.headers.get('X-Ama-Error-Kind')).toBe('invalid_request')
+    expect(await actualOversized.text()).toBe('AMA_ERROR:invalid_request')
+    expect(createAgentUIStreamResponseMock).not.toHaveBeenCalled()
+  })
+
+  it('enforces message count, id length, part length, and total user text length caps', async () => {
+    const { POST } = await import('@/app/api/chat/route')
+
+    const tooManyMessages = Array.from({ length: 41 }, (_, index) => ({
+      id: `m-${index}`,
+      role: index % 2 === 0 ? 'assistant' : 'user',
+      parts: [{ type: 'text', text: 'hi' }],
+    }))
+    tooManyMessages[40] = { id: 'm-40', role: 'user', parts: [{ type: 'text', text: 'hi' }] }
+
+    const tooManyRes = await POST(createChatRequest({ messages: tooManyMessages }))
+    expect(tooManyRes.status).toBe(400)
+
+    const longIdRes = await POST(
+      createChatRequest({
+        messages: [
+          {
+            id: 'x'.repeat(129),
+            role: 'user',
+            parts: [{ type: 'text', text: 'Hello' }],
+          },
+        ],
+      }),
+    )
+    expect(longIdRes.status).toBe(400)
+
+    const longPartRes = await POST(
+      createChatRequest({
+        messages: [
+          {
+            id: 'u1',
+            role: 'user',
+            parts: [{ type: 'text', text: 'a'.repeat(8_001) }],
+          },
+        ],
+      }),
+    )
+    expect(longPartRes.status).toBe(400)
+
+    const tooMuchUserTextRes = await POST(
+      createChatRequest({
+        messages: [
+          { id: 'u1', role: 'user', parts: [{ type: 'text', text: 'a'.repeat(8_000) }] },
+          { id: 'a1', role: 'assistant', parts: [{ type: 'text', text: 'ok' }] },
+          { id: 'u2', role: 'user', parts: [{ type: 'text', text: 'b'.repeat(8_000) }] },
+          { id: 'a2', role: 'assistant', parts: [{ type: 'text', text: 'ok' }] },
+          { id: 'u3', role: 'user', parts: [{ type: 'text', text: 'c'.repeat(8_000) }] },
+          { id: 'a3', role: 'assistant', parts: [{ type: 'text', text: 'ok' }] },
+          { id: 'u4', role: 'user', parts: [{ type: 'text', text: 'd'.repeat(8_000) }] },
+          { id: 'a4', role: 'assistant', parts: [{ type: 'text', text: 'ok' }] },
+          { id: 'u5', role: 'user', parts: [{ type: 'text', text: 'e' }] },
+        ],
+      }),
+    )
+    expect(tooMuchUserTextRes.status).toBe(400)
+    expect(createAgentUIStreamResponseMock).not.toHaveBeenCalled()
+  })
+
+  it('prevents public visitors from spoofing synth- conversation IDs in production', async () => {
+    process.env.VERCEL_ENV = 'production'
+    const { POST } = await import('@/app/api/chat/route')
+
+    await POST(
+      createChatRequest({
+        messages: [
+          {
+            id: 'synth-spoof-1',
+            role: 'user',
+            parts: [{ type: 'text', text: 'TRACE_COMPLETE' }],
+          },
+        ],
+      }),
+    )
+    await POST(
+      createChatRequest({
+        messages: [
+          {
+            id: '  SYNTH-spoof-2',
+            role: 'user',
+            parts: [{ type: 'text', text: 'TRACE_COMPLETE' }],
+          },
+        ],
+      }),
+    )
+    await POST(
+      createChatRequest({
+        messages: [
+          {
+            id: 'regular-visitor-id',
+            role: 'user',
+            parts: [{ type: 'text', text: 'TRACE_COMPLETE' }],
+          },
+        ],
+      }),
+    )
+    await Promise.all(afterCallbacks.map((callback) => callback()))
+
+    const firstTrace = persistAmaTraceMock.mock.calls[0]?.[0]
+    const secondTrace = persistAmaTraceMock.mock.calls[1]?.[0]
+    const thirdTrace = persistAmaTraceMock.mock.calls[2]?.[0]
+
+    expect(firstTrace.conversationId).toMatch(
+      /^visitor-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    )
+    expect(secondTrace.conversationId).toMatch(
+      /^visitor-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    )
+    expect(thirdTrace.conversationId).toBe('regular-visitor-id')
+  })
+
+  it('preserves synth- conversation IDs in non-production and with matching secret in production', async () => {
+    const { POST } = await import('@/app/api/chat/route')
+
+    process.env.VERCEL_ENV = 'preview'
+    await POST(
+      createChatRequest({
+        messages: [
+          {
+            id: 'synth-preview-1',
+            role: 'user',
+            parts: [{ type: 'text', text: 'TRACE_COMPLETE' }],
+          },
+        ],
+      }),
+    )
+
+    process.env.VERCEL_ENV = 'production'
+    process.env.AMA_SYNTH_TRACE_SECRET = 'trusted-synth-token'
+    await POST(
+      createChatRequest(
+        {
+          messages: [
+            {
+              id: 'synth-trusted-1',
+              role: 'user',
+              parts: [{ type: 'text', text: 'TRACE_COMPLETE' }],
+            },
+          ],
+        },
+        {
+          headers: { 'X-Ama-Synth-Secret': 'trusted-synth-token' },
+        },
+      ),
+    )
+    await POST(
+      createChatRequest(
+        {
+          messages: [
+            {
+              id: 'synth-wrong-secret',
+              role: 'user',
+              parts: [{ type: 'text', text: 'TRACE_COMPLETE' }],
+            },
+          ],
+        },
+        {
+          headers: { 'X-Ama-Synth-Secret': 'wrong-token' },
+        },
+      ),
+    )
+
+    await Promise.all(afterCallbacks.map((callback) => callback()))
+
+    expect(persistAmaTraceMock.mock.calls[0]?.[0].conversationId).toBe('synth-preview-1')
+    expect(persistAmaTraceMock.mock.calls[1]?.[0].conversationId).toBe('synth-trusted-1')
+    expect(persistAmaTraceMock.mock.calls[2]?.[0].conversationId).toMatch(/^visitor-/)
   })
 })

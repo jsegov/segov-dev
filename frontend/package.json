@@ -32,8 +32,9 @@
     "@radix-ui/react-slot": "1.1.1",
     "@radix-ui/react-toast": "1.2.15",
     "@vercel/analytics": "1.6.1",
-    "@vercel/blob": "^2.0.0",
+    "@vercel/blob": "^2.9.0",
     "@vercel/edge-config": "1.4.3",
+    "@vercel/speed-insights": "^2.1.1",
     "ai": "^6.0.238",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -45,7 +46,6 @@
     "react-dom": "19.1.9",
     "react-markdown": "^9.0.1",
     "remark-gfm": "^4.0.0",
-    "streamdown": "^2.4.0",
     "tailwind-merge": "^2.5.5",
     "zod": "^4.1.12"
   },

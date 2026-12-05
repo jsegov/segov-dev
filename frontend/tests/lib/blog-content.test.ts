@@ -1,15 +1,27 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { get as getBlob, list } from '@vercel/blob'
-import { getAllBlogSlugs, getBlogPostBySlug, getBlogPosts } from '@/lib/blog-content'
+import { BlobNotFoundError, get as getBlob, list } from '@vercel/blob'
+import type * as VercelBlobModule from '@vercel/blob'
+import {
+  getAllBlogSlugs,
+  getBlogPostBySlug,
+  getBlogPosts,
+  MAX_BLOG_POST_BLOB_BYTES,
+  resetBlogPrefixWarningForTests,
+} from '@/lib/blog-content'
 
-vi.mock('@vercel/blob', () => ({
-  get: vi.fn(),
-  list: vi.fn(),
-}))
+vi.mock('@vercel/blob', async (importOriginal) => {
+  const actual = await importOriginal<typeof VercelBlobModule>()
+  return {
+    ...actual,
+    get: vi.fn(),
+    list: vi.fn(),
+  }
+})
 
 const getBlobMock = vi.mocked(getBlob)
 const listBlobMock = vi.mocked(list)
 const consoleErrorMock = vi.spyOn(console, 'error').mockImplementation(() => {})
+const consoleWarnMock = vi.spyOn(console, 'warn').mockImplementation(() => {})
 
 function createListBlob(pathname: string) {
   return {
@@ -26,11 +38,14 @@ describe('blog content backed by Vercel Blob', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     consoleErrorMock.mockClear()
+    consoleWarnMock.mockClear()
+    resetBlogPrefixWarningForTests()
     delete process.env.BLOB_BLOG_PREFIX
   })
 
   afterAll(() => {
     consoleErrorMock.mockRestore()
+    consoleWarnMock.mockRestore()
   })
 
   it('lists paginated markdown posts, ignores nested files, and sorts by publishedDate', async () => {
@@ -104,47 +119,24 @@ Newer body`).body,
     })
   })
 
-  it('derives slugs from readable blob pathnames and filters unreadable ones', async () => {
+  it('derives slugs directly from listed markdown pathnames without downloading blob bodies', async () => {
     process.env.BLOB_BLOG_PREFIX = 'blog/'
     listBlobMock.mockResolvedValueOnce({
       blobs: [
         createListBlob('blog/first-post.md'),
-        createListBlob('blog/second-post.md'),
+        createListBlob('blog/second_post_2.md'),
         createListBlob('blog/nested/skip-me.md'),
-        createListBlob('blog/unreadable.md'),
+        createListBlob('blog/ignore.txt'),
+        createListBlob('blog/invalid slug.md'),
       ],
       hasMore: false,
-    })
-    getBlobMock.mockImplementation(async (pathname) => {
-      if (pathname === 'blog/first-post.md' || pathname === 'blog/second-post.md') {
-        return {
-          statusCode: 200,
-          stream: new Response(`---
-title: ${pathname}
-publishedDate: 2025-01-01
----
-Body`).body,
-        } as Awaited<ReturnType<typeof getBlob>>
-      }
-
-      return null
     })
 
     const slugs = await getAllBlogSlugs()
 
-    expect(slugs).toEqual(['first-post', 'second-post'])
-    expect(getBlobMock).toHaveBeenCalledWith('blog/first-post.md', {
-      access: 'private',
-      useCache: false,
-    })
-    expect(getBlobMock).toHaveBeenCalledWith('blog/second-post.md', {
-      access: 'private',
-      useCache: false,
-    })
-    expect(getBlobMock).toHaveBeenCalledWith('blog/unreadable.md', {
-      access: 'private',
-      useCache: false,
-    })
+    expect(slugs).toEqual(['first-post', 'second_post_2'])
+    expect(listBlobMock).toHaveBeenCalledWith({ prefix: 'blog/', cursor: undefined })
+    expect(getBlobMock).not.toHaveBeenCalled()
   })
 
   it('fetches a post directly by slug and ignores slug frontmatter', async () => {
@@ -173,15 +165,38 @@ Blob body`).body,
     })
   })
 
-  it('returns empty results when BLOB_BLOG_PREFIX is missing', async () => {
+  it('returns empty results and logs a one-time structured warning when BLOB_BLOG_PREFIX is missing', async () => {
     await expect(getBlogPosts()).resolves.toEqual([])
     await expect(getAllBlogSlugs()).resolves.toEqual([])
     await expect(getBlogPostBySlug('missing')).resolves.toBeNull()
     expect(listBlobMock).not.toHaveBeenCalled()
     expect(getBlobMock).not.toHaveBeenCalled()
+    expect(consoleWarnMock).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(consoleWarnMock.mock.calls[0]?.[0]))).toMatchObject({
+      event: 'blog_prefix_unset',
+    })
   })
 
-  it('skips unreadable, empty, and malformed blobs while keeping valid posts', async () => {
+  it('rejects invalid slugs without querying Vercel Blob', async () => {
+    process.env.BLOB_BLOG_PREFIX = 'blog'
+
+    for (const invalidSlug of [
+      '',
+      '   ',
+      '../secret',
+      'nested/post',
+      'post.md',
+      'post with spaces',
+      'post?query=1',
+      'post#hash',
+    ]) {
+      await expect(getBlogPostBySlug(invalidSlug)).resolves.toBeNull()
+    }
+
+    expect(getBlobMock).not.toHaveBeenCalled()
+  })
+
+  it('skips missing, empty, oversized, and malformed blobs while keeping valid posts', async () => {
     process.env.BLOB_BLOG_PREFIX = 'blog'
     listBlobMock.mockResolvedValueOnce({
       blobs: [
@@ -190,9 +205,13 @@ Blob body`).body,
         createListBlob('blog/empty.md'),
         createListBlob('blog/malformed.md'),
         createListBlob('blog/missing.md'),
+        createListBlob('blog/too-large-header.md'),
+        createListBlob('blog/too-large-stream.md'),
       ],
       hasMore: false,
     })
+
+    const cancelMock = vi.fn().mockResolvedValue(undefined)
 
     getBlobMock.mockImplementation(async (pathname) => {
       if (pathname === 'blog/valid.md') {
@@ -234,6 +253,27 @@ Malformed body`).body,
         } as Awaited<ReturnType<typeof getBlob>>
       }
 
+      if (pathname === 'blog/too-large-header.md') {
+        return {
+          statusCode: 200,
+          blob: { size: MAX_BLOG_POST_BLOB_BYTES + 1 },
+          stream: { cancel: cancelMock },
+        } as unknown as Awaited<ReturnType<typeof getBlob>>
+      }
+
+      if (pathname === 'blog/too-large-stream.md') {
+        const oversizedChunk = new Uint8Array(MAX_BLOG_POST_BLOB_BYTES + 16).fill(65)
+        return {
+          statusCode: 200,
+          stream: new ReadableStream({
+            start(controller) {
+              controller.enqueue(oversizedChunk)
+              controller.close()
+            },
+          }),
+        } as Awaited<ReturnType<typeof getBlob>>
+      }
+
       return null
     })
 
@@ -241,15 +281,47 @@ Malformed body`).body,
 
     expect(posts).toHaveLength(1)
     expect(posts[0]?.slug).toBe('valid')
+    expect(cancelMock).toHaveBeenCalledTimes(1)
+    expect(consoleWarnMock).toHaveBeenCalledTimes(2)
+    expect(JSON.parse(String(consoleWarnMock.mock.calls[0]?.[0]))).toMatchObject({
+      event: 'blog_post_blob_too_large',
+      pathname: 'blog/too-large-header.md',
+    })
+    expect(JSON.parse(String(consoleWarnMock.mock.calls[1]?.[0]))).toMatchObject({
+      event: 'blog_post_blob_too_large',
+      pathname: 'blog/too-large-stream.md',
+    })
   })
 
-  it('returns empty lists on list failure and null when a direct blob lookup is missing', async () => {
+  it('propagates transient Blob errors so ISR can serve stale-while-error while returning null on 404', async () => {
     process.env.BLOB_BLOG_PREFIX = 'blog'
-    listBlobMock.mockRejectedValue(new Error('list failed'))
-    getBlobMock.mockResolvedValueOnce(null)
+    listBlobMock.mockRejectedValueOnce(new Error('list 503'))
+    await expect(getBlogPosts()).rejects.toThrow('list 503')
 
-    await expect(getBlogPosts()).resolves.toEqual([])
-    await expect(getAllBlogSlugs()).resolves.toEqual([])
-    await expect(getBlogPostBySlug('missing')).resolves.toBeNull()
+    listBlobMock.mockRejectedValueOnce(new Error('list 502'))
+    await expect(getAllBlogSlugs()).rejects.toThrow('list 502')
+
+    listBlobMock.mockResolvedValueOnce({
+      blobs: [createListBlob('blog/transient-post.md')],
+      hasMore: false,
+    })
+    getBlobMock.mockRejectedValueOnce(new Error('blob 503'))
+    await expect(getBlogPosts()).rejects.toThrow('blob 503')
+
+    getBlobMock.mockRejectedValueOnce(new Error('network timeout'))
+    await expect(getBlogPostBySlug('transient-slug')).rejects.toThrow('network timeout')
+
+    getBlobMock.mockResolvedValueOnce(null)
+    await expect(getBlogPostBySlug('missing-slug')).resolves.toBeNull()
+
+    const notFoundError = new Error('Blob does not exist')
+    notFoundError.name = 'BlobNotFoundError'
+    getBlobMock.mockRejectedValueOnce(notFoundError)
+    await expect(getBlogPostBySlug('not-found-error-slug')).resolves.toBeNull()
+
+    const realBlobNotFoundError = new BlobNotFoundError()
+    expect(realBlobNotFoundError.name).toBe('Error')
+    getBlobMock.mockRejectedValueOnce(realBlobNotFoundError)
+    await expect(getBlogPostBySlug('real-not-found-error-slug')).resolves.toBeNull()
   })
 })

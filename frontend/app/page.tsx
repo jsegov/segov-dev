@@ -1,12 +1,11 @@
 import Link from 'next/link'
-import { connection } from 'next/server'
 import { Navbar } from '@/components/navbar'
 import { Github } from 'lucide-react'
 import { getAboutMe } from '@/lib/content'
 
-export default async function Home() {
-  await connection()
+export const revalidate = 300
 
+export default async function Home() {
   let aboutMe = null
   let error: string | null = null
 

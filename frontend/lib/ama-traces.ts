@@ -10,6 +10,7 @@ import {
   type AmaAgentSettings,
   type AMA_TOOL_DECLARATIONS,
 } from '@/lib/ama-agent'
+import { AMA_INFERENCE_PROVIDER_NAME } from '@/lib/ama-model-config'
 
 export type AmaRequestTrigger = 'submit-message' | 'regenerate-message'
 
@@ -63,6 +64,25 @@ interface TraceWriteFailureLog {
   environment: string
 }
 
+interface TraceWriteSuccessLog {
+  event: 'ama_trace_write_succeeded'
+  traceId: string
+  attempt: number
+  durationMs: number
+  provider: string | null
+  deploymentEnvironment: string
+  finishReason: string
+}
+
+type TraceSkipReason = 'disabled' | 'missing_database_url'
+
+interface TraceWriteSkippedLog {
+  event: 'ama_trace_skipped'
+  traceId: string
+  reason: TraceSkipReason
+  deploymentEnvironment: string
+}
+
 type AmaTraceWriter = (trace: AmaTracePayload, signal: AbortSignal) => Promise<void>
 
 export interface PersistAmaTraceOptions {
@@ -71,7 +91,10 @@ export interface PersistAmaTraceOptions {
   writer?: AmaTraceWriter
   sleep?: (milliseconds: number) => Promise<void>
   random?: () => number
+  now?: () => number
   logFailure?: (event: TraceWriteFailureLog) => void
+  logSuccess?: (event: TraceWriteSuccessLog) => void
+  logSkipped?: (event: TraceWriteSkippedLog) => void
   maxAttempts?: number
   timeoutMs?: number
 }
@@ -116,10 +139,50 @@ function cloneImmutable<T>(value: T): T {
   return clone
 }
 
-function getGatewayProvider(providerMetadata: ProviderMetadata | undefined): string | null {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function getNonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null
+}
+
+function getModelProviderName(
+  options: Parameters<AmaTraceCollector['prepareCall']>[0],
+): string | null {
+  const model = 'model' in options ? options.model : undefined
+  if (!isRecord(model)) {
+    return null
+  }
+
+  const provider = getNonEmptyString(model.provider)
+  if (!provider) {
+    return null
+  }
+
+  const normalized = getNonEmptyString(provider.split('.')[0])
+  return normalized && normalized !== 'gateway' ? normalized : null
+}
+
+function getTraceProvider(
+  providerMetadata: ProviderMetadata | undefined,
+  fallbackModelProvider: string | null = null,
+): string | null {
   const gatewayMetadata = providerMetadata?.gateway
-  const provider = gatewayMetadata?.provider
-  return typeof provider === 'string' && provider.trim() ? provider : null
+  if (isRecord(gatewayMetadata)) {
+    const routing = isRecord(gatewayMetadata.routing) ? gatewayMetadata.routing : undefined
+    return (
+      getNonEmptyString(routing?.finalProvider) ??
+      getNonEmptyString(routing?.resolvedProvider) ??
+      getNonEmptyString(gatewayMetadata.provider)
+    )
+  }
+
+  if (isRecord(providerMetadata?.[AMA_INFERENCE_PROVIDER_NAME])) {
+    return AMA_INFERENCE_PROVIDER_NAME
+  }
+
+  return fallbackModelProvider
 }
 
 function getModelMessages(
@@ -147,6 +210,7 @@ export function createAmaTraceCollector(
     ? getAmaSystemPromptVersion(promptManifest)
     : AMA_SYSTEM_PROMPT_VERSION
   let capturedInputMessages: readonly ModelMessage[] | null = null
+  let capturedModelProvider: string | null = null
   let settled = false
   let settlePayload: (payload: AmaTracePayload | null) => void = () => undefined
   const payload = new Promise<AmaTracePayload | null>((resolve) => {
@@ -165,6 +229,7 @@ export function createAmaTraceCollector(
   const prepareCall: AmaTraceCollector['prepareCall'] = (callOptions) => {
     const messages = getModelMessages(callOptions)
     capturedInputMessages = messages ? cloneImmutable(messages) : null
+    capturedModelProvider = getModelProviderName(callOptions)
     return callOptions
   }
 
@@ -188,7 +253,7 @@ export function createAmaTraceCollector(
           typeof event.response?.modelId === 'string' && event.response.modelId.trim()
             ? event.response.modelId
             : options.model,
-        provider: getGatewayProvider(event.providerMetadata),
+        provider: getTraceProvider(event.providerMetadata, capturedModelProvider),
         inputMessages: capturedInputMessages,
         responseMessages: event.response.messages,
         totalUsage: event.totalUsage,
@@ -302,21 +367,65 @@ function createNeonWriter(databaseUrl: string): AmaTraceWriter {
   }
 }
 
-function getErrorProperty(error: unknown, property: 'code' | 'status' | 'statusCode'): unknown {
-  if (error === null || typeof error !== 'object') {
-    return undefined
+const MAX_ERROR_CHAIN_DEPTH = 10
+const NEON_HTTP_STATUS_PATTERN = /Server error \(HTTP status (\d{3})\)/i
+const DEFAULT_AMA_TRACE_TIMEOUT_MS = 6_000
+
+function collectErrorChain(error: unknown): object[] {
+  const errors: object[] = []
+  const seen = new Set<object>()
+  const queue: Array<{ value: unknown; depth: number }> = [{ value: error, depth: 0 }]
+
+  while (queue.length > 0) {
+    const current = queue.shift()!
+    if (
+      current.depth > MAX_ERROR_CHAIN_DEPTH ||
+      current.value === null ||
+      typeof current.value !== 'object' ||
+      seen.has(current.value)
+    ) {
+      continue
+    }
+
+    seen.add(current.value)
+    errors.push(current.value)
+
+    const record = current.value as { cause?: unknown; sourceError?: unknown }
+    if (record.cause !== undefined) {
+      queue.push({ value: record.cause, depth: current.depth + 1 })
+    }
+    if (record.sourceError !== undefined) {
+      queue.push({ value: record.sourceError, depth: current.depth + 1 })
+    }
   }
 
-  const value = (error as Record<string, unknown>)[property]
-  if (value !== undefined) {
-    return value
-  }
-
-  return getErrorProperty((error as { cause?: unknown }).cause, property)
+  return errors
 }
 
-function getErrorCode(error: unknown): string | null {
-  const code = getErrorProperty(error, 'code')
+function getErrorProperty(
+  error: unknown,
+  property: 'code' | 'status' | 'statusCode',
+  errorChain: readonly object[] = collectErrorChain(error),
+): unknown {
+  for (const node of errorChain) {
+    const value = (node as Record<string, unknown>)[property]
+    if (property === 'code') {
+      if (typeof value === 'string' && value) {
+        return value
+      }
+    } else if (typeof value === 'number' && Number.isFinite(value)) {
+      return value
+    }
+  }
+
+  return undefined
+}
+
+function getErrorCode(
+  error: unknown,
+  errorChain: readonly object[] = collectErrorChain(error),
+): string | null {
+  const code = getErrorProperty(error, 'code', errorChain)
   return typeof code === 'string' && code ? code : null
 }
 
@@ -328,24 +437,70 @@ function getErrorName(error: unknown): string {
   return 'UnknownError'
 }
 
+function isAbortError(error: object): boolean {
+  return (
+    (error instanceof Error ||
+      (typeof DOMException !== 'undefined' && error instanceof DOMException)) &&
+    error.name === 'AbortError'
+  )
+}
+
+function isRetryableHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599)
+}
+
+function getHttpStatusFromMessage(error: object): number | undefined {
+  const message = (error as { message?: unknown }).message
+  if (typeof message !== 'string') {
+    return undefined
+  }
+
+  const match = NEON_HTTP_STATUS_PATTERN.exec(message)
+  if (!match) {
+    return undefined
+  }
+
+  const status = Number(match[1])
+  return Number.isInteger(status) ? status : undefined
+}
+
+function getErrorHttpStatus(error: unknown, errorChain: readonly object[]): number | undefined {
+  const directStatus =
+    getErrorProperty(error, 'status', errorChain) ??
+    getErrorProperty(error, 'statusCode', errorChain)
+  if (typeof directStatus === 'number') {
+    return directStatus
+  }
+
+  for (const node of errorChain) {
+    const parsedStatus = getHttpStatusFromMessage(node)
+    if (parsedStatus !== undefined) {
+      return parsedStatus
+    }
+  }
+
+  return undefined
+}
+
 export function isRetryableAmaTraceError(error: unknown): boolean {
-  if (error instanceof AmaTraceTimeoutError) {
+  const errorChain = collectErrorChain(error)
+
+  for (const node of errorChain) {
+    if (node instanceof AmaTraceTimeoutError) {
+      return true
+    }
+
+    if (node instanceof TypeError || isAbortError(node)) {
+      return true
+    }
+  }
+
+  const status = getErrorHttpStatus(error, errorChain)
+  if (status !== undefined && isRetryableHttpStatus(status)) {
     return true
   }
 
-  if (error instanceof TypeError || (error instanceof Error && error.name === 'AbortError')) {
-    return true
-  }
-
-  const status = getErrorProperty(error, 'status') ?? getErrorProperty(error, 'statusCode')
-  if (
-    typeof status === 'number' &&
-    (status === 408 || status === 429 || (status >= 500 && status <= 599))
-  ) {
-    return true
-  }
-
-  const code = getErrorCode(error)
+  const code = getErrorCode(error, errorChain)
   if (!code) {
     return false
   }
@@ -402,6 +557,19 @@ function defaultLogFailure(event: TraceWriteFailureLog) {
   console.error(JSON.stringify(event))
 }
 
+function defaultLogSuccess(event: TraceWriteSuccessLog) {
+  console.info(JSON.stringify(event))
+}
+
+function defaultLogSkipped(event: TraceWriteSkippedLog) {
+  if (event.reason === 'missing_database_url') {
+    console.warn(JSON.stringify(event))
+    return
+  }
+
+  console.info(JSON.stringify(event))
+}
+
 function getRetryDelay(attempt: number, random: () => number): number {
   const exponentialDelay = 250 * 2 ** (attempt - 1)
   return exponentialDelay + Math.floor(random() * exponentialDelay)
@@ -411,15 +579,29 @@ export async function persistAmaTrace(
   trace: AmaTracePayload,
   options: PersistAmaTraceOptions = {},
 ): Promise<void> {
+  const logFailure = options.logFailure ?? defaultLogFailure
+  const logSuccess = options.logSuccess ?? defaultLogSuccess
+  const logSkipped = options.logSkipped ?? defaultLogSkipped
   const enabled = options.enabled ?? process.env.AMA_TRACE_LOGGING_ENABLED !== '0'
   if (!enabled) {
+    logSkipped({
+      event: 'ama_trace_skipped',
+      traceId: trace.id,
+      reason: 'disabled',
+      deploymentEnvironment: trace.deploymentEnvironment,
+    })
     return
   }
 
   const databaseUrl = options.databaseUrl ?? process.env.DATABASE_URL
-  const logFailure = options.logFailure ?? defaultLogFailure
   if (!options.writer && !databaseUrl) {
     const error = new AmaTraceConfigurationError()
+    logSkipped({
+      event: 'ama_trace_skipped',
+      traceId: trace.id,
+      reason: 'missing_database_url',
+      deploymentEnvironment: trace.deploymentEnvironment,
+    })
     logFailure({
       event: 'ama_trace_write_failed',
       traceId: trace.id,
@@ -436,8 +618,10 @@ export async function persistAmaTrace(
     options.sleep ??
     ((milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)))
   const random = options.random ?? Math.random
+  const now = options.now ?? Date.now
   const maxAttempts = options.maxAttempts ?? 3
-  const timeoutMs = options.timeoutMs ?? 3_000
+  const timeoutMs = options.timeoutMs ?? DEFAULT_AMA_TRACE_TIMEOUT_MS
+  const startedAt = now()
   let attemptCount = 0
   let lastError: unknown
 
@@ -446,6 +630,15 @@ export async function persistAmaTrace(
 
     try {
       await runWithTimeout(writer, trace, timeoutMs)
+      logSuccess({
+        event: 'ama_trace_write_succeeded',
+        traceId: trace.id,
+        attempt: attemptCount,
+        durationMs: Math.max(0, Math.round(now() - startedAt)),
+        provider: trace.provider,
+        deploymentEnvironment: trace.deploymentEnvironment,
+        finishReason: trace.finishReason,
+      })
       return
     } catch (error) {
       lastError = error
