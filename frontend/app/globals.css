@@ -26,7 +26,7 @@
     --accent: 0 0% 96.1%;
     --accent-foreground: 0 0% 9%;
 
-    --destructive: 0 84.2% 60.2%;
+    --destructive: 0 74% 42%;
     --destructive-foreground: 0 0% 98%;
 
     --border: 0 0% 10%; /* Dark border for contrast in light mode */
@@ -59,8 +59,8 @@
     --accent: 0 0% 14.9%;
     --accent-foreground: 0 0% 98%;
 
-    --destructive: 0 62.8% 30.6%;
-    --destructive-foreground: 0 0% 98%;
+    --destructive: 0 84% 66%;
+    --destructive-foreground: 0 0% 9%;
 
     --border: 0 0% 87.8%; /* Light border for contrast in dark mode */
     --input: 0 0% 87.8%;
@@ -90,16 +90,8 @@
     @apply text-xl md:text-2xl font-bold;
   }
 
-  .terminal-prompt {
-    @apply flex items-center;
-  }
-
-  .terminal-prompt-symbol {
-    @apply mr-2 text-foreground;
-  }
-
   .terminal-input {
-    @apply bg-transparent border-none outline-none text-foreground w-full;
+    @apply bg-transparent border-none text-foreground w-full rounded-sm px-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring;
   }
 
   .blinking-cursor {
@@ -113,104 +105,86 @@
   .card {
     @apply border border-border/30 rounded-md p-4 hover:border-border transition-colors duration-200 bg-card text-card-foreground;
   }
-}
 
-@keyframes blink {
-  0%,
-  100% {
-    opacity: 1;
+  .terminal-window {
+    @apply bg-background border border-border/30 rounded-md overflow-hidden;
   }
-  50% {
-    opacity: 0;
+
+  .terminal-window-header {
+    @apply bg-muted p-2 border-b border-border/30 flex items-center;
   }
-}
 
-.animate-blink {
-  animation: blink 1s infinite;
-}
+  .terminal-window-content {
+    @apply p-4 overflow-y-auto max-h-[70vh];
+  }
 
-.terminal-window {
-  @apply bg-background border border-border/30 rounded-md overflow-hidden;
-}
+  .terminal-line {
+    @apply mb-2;
+  }
 
-.terminal-window-header {
-  @apply bg-muted p-2 border-b border-border/30 flex items-center;
-}
+  .terminal-command {
+    @apply text-foreground;
+  }
 
-.terminal-window-circle {
-  @apply w-3 h-3 rounded-full mx-1;
-}
+  .terminal-response {
+    @apply text-muted-foreground;
+  }
 
-.terminal-window-content {
-  @apply p-4 overflow-y-auto max-h-[70vh];
-}
+  .ama-markdown {
+    @apply max-w-none text-foreground;
+  }
 
-.terminal-line {
-  @apply mb-2;
-}
+  .ama-markdown h1,
+  .ama-markdown h2,
+  .ama-markdown h3,
+  .ama-markdown h4,
+  .ama-markdown h5,
+  .ama-markdown h6 {
+    @apply mb-2 mt-3 font-bold;
+  }
 
-.terminal-command {
-  @apply text-foreground;
-}
+  .ama-markdown h1 {
+    @apply text-lg;
+  }
 
-.terminal-response {
-  @apply text-muted-foreground;
-}
+  .ama-markdown h2,
+  .ama-markdown h3,
+  .ama-markdown h4,
+  .ama-markdown h5,
+  .ama-markdown h6 {
+    @apply text-base;
+  }
 
-.ama-markdown {
-  @apply max-w-none text-foreground;
-}
+  .ama-markdown p {
+    @apply mb-2;
+  }
 
-.ama-markdown h1,
-.ama-markdown h2,
-.ama-markdown h3,
-.ama-markdown h4,
-.ama-markdown h5,
-.ama-markdown h6 {
-  @apply mb-2 mt-3 font-bold;
-}
+  .ama-markdown ul,
+  .ama-markdown ol {
+    @apply my-2 ml-5 space-y-1;
+  }
 
-.ama-markdown h1 {
-  @apply text-lg;
-}
+  .ama-markdown ul {
+    @apply list-disc;
+  }
 
-.ama-markdown h2,
-.ama-markdown h3,
-.ama-markdown h4,
-.ama-markdown h5,
-.ama-markdown h6 {
-  @apply text-base;
-}
+  .ama-markdown ol {
+    @apply list-decimal;
+  }
 
-.ama-markdown p {
-  @apply mb-2;
-}
+  .ama-markdown a {
+    @apply text-primary underline underline-offset-4;
+  }
 
-.ama-markdown ul,
-.ama-markdown ol {
-  @apply my-2 ml-5 space-y-1;
-}
+  .ama-markdown code {
+    @apply rounded bg-muted px-1 py-0.5 text-sm text-foreground;
+  }
 
-.ama-markdown ul {
-  @apply list-disc;
-}
+  .ama-markdown pre {
+    @apply my-3 overflow-x-auto rounded border border-border/30 bg-muted p-3;
+  }
 
-.ama-markdown ol {
-  @apply list-decimal;
-}
-
-.ama-markdown a {
-  @apply text-primary underline underline-offset-4;
-}
-
-.ama-markdown code {
-  @apply rounded bg-muted px-1 py-0.5 text-sm text-foreground;
-}
-
-.ama-markdown pre {
-  @apply my-3 overflow-x-auto rounded border border-border/30 bg-muted p-3;
-}
-
-.ama-markdown pre code {
-  @apply bg-transparent p-0;
+  .ama-markdown pre code {
+    @apply bg-transparent p-0;
+  }
 }

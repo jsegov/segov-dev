@@ -5,7 +5,7 @@ import { Navbar } from '@/components/navbar'
 import { useToast } from '@/hooks/use-toast'
 import { DefaultChatTransport } from 'ai'
 import { type UIMessage, useChat } from '@ai-sdk/react'
-import { RotateCcw, Square, Trash2 } from 'lucide-react'
+import { CornerDownLeft, RotateCcw, Square, Trash2 } from 'lucide-react'
 import { Streamdown } from 'streamdown'
 import { observeAmaSseResponse } from '@/lib/ama-sse-diagnostics'
 import {
@@ -31,9 +31,16 @@ const HELP_MESSAGE = [
   'Commands:',
   'help - show this help',
   'clear/reset - clear this local session',
-  'stop - stop the current response',
   'retry/again - regenerate the last response',
+  'Use the Stop button to stop an active response.',
 ].join('\n')
+
+interface LocalTerminalEntry {
+  id: string
+  afterMessageId: string | null
+  command?: string
+  output: string
+}
 const PROMPT_SUGGESTIONS = [
   'Tell me about your career',
   'What projects best show your AI work?',
@@ -119,14 +126,6 @@ function getMessageText(parts: UIMessage['parts']): string {
 
 function createMessageId(): string {
   return `local-${Date.now()}-${Math.random().toString(36).slice(2)}`
-}
-
-function createTextMessage(role: 'user' | 'assistant', text: string): UIMessage {
-  return {
-    id: createMessageId(),
-    role,
-    parts: [{ type: 'text', text }],
-  }
 }
 
 function sanitizeMessages(messages: UIMessage[]): UIMessage[] {
@@ -257,6 +256,7 @@ function getFollowUpSuggestions(messages: UIMessage[]): string[] {
 
 export default function AMAPage() {
   const [input, setInput] = useState('')
+  const [localEntries, setLocalEntries] = useState<LocalTerminalEntry[]>([])
   const [hasHydratedMessages, setHasHydratedMessages] = useState(false)
   const [completedAnnouncement, setCompletedAnnouncement] = useState('')
   const messagesEndRef = useRef<HTMLDivElement>(null)
@@ -347,7 +347,7 @@ export default function AMAPage() {
   const isLoading = status === 'submitted' || status === 'streaming'
   const canRetry = !isLoading && hasUserMessage(messages)
   const canStop = isLoading
-  const canClear = !isLoading && !isInitialSession(messages)
+  const canClear = !isLoading && (!isInitialSession(messages) || localEntries.length > 0)
   const followUpSuggestions = isLoading ? [] : getFollowUpSuggestions(messages)
   const promptSuggestions = hasUserMessage(messages) || isLoading ? [] : PROMPT_SUGGESTIONS
 
@@ -372,7 +372,7 @@ export default function AMAPage() {
 
   useEffect(() => {
     scrollToBottom()
-  }, [messages])
+  }, [messages, localEntries])
 
   useEffect(() => {
     if (!hasHydratedMessages || isLoading) {
@@ -398,24 +398,25 @@ export default function AMAPage() {
     })
   }, [error, toast])
 
-  function appendLocalAssistantMessage(text: string, commandText?: string) {
-    const baseMessages = messages
-    const nextMessages = commandText
-      ? [
-          ...baseMessages,
-          createTextMessage('user', commandText),
-          createTextMessage('assistant', text),
-        ]
-      : [...baseMessages, createTextMessage('assistant', text)]
-
-    setMessages(nextMessages)
-    setCompletedAnnouncement(text)
+  function appendLocalOutput(output: string, command?: string) {
+    const afterMessageId = messages.at(-1)?.id ?? null
+    setLocalEntries((prev) => [
+      ...prev,
+      {
+        id: createMessageId(),
+        afterMessageId,
+        command,
+        output,
+      },
+    ])
+    setCompletedAnnouncement(output)
   }
 
   function resetSession() {
     clearError()
     clearStoredMessages(reportStorageError)
     setMessages(INITIAL_MESSAGES)
+    setLocalEntries([])
     setCompletedAnnouncement('')
   }
 
@@ -438,7 +439,7 @@ export default function AMAPage() {
       if (isLoading) {
         stop()
       } else {
-        appendLocalAssistantMessage('No active response.', trimmedText)
+        appendLocalOutput('No active response.', trimmedText)
       }
       return true
     }
@@ -448,7 +449,7 @@ export default function AMAPage() {
     }
 
     if (command === 'help') {
-      appendLocalAssistantMessage(HELP_MESSAGE, trimmedText)
+      appendLocalOutput(HELP_MESSAGE, trimmedText)
       return true
     }
 
@@ -461,7 +462,7 @@ export default function AMAPage() {
       if (canRetry) {
         await retryLastResponse()
       } else {
-        appendLocalAssistantMessage('No previous prompt to retry.', trimmedText)
+        appendLocalOutput('No previous prompt to retry.', trimmedText)
       }
       return true
     }
@@ -482,17 +483,44 @@ export default function AMAPage() {
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
 
-    const didConsumeInput = await submitText(input)
-    if (didConsumeInput) {
-      setInput('')
+    const trimmedText = input.trim()
+    if (!trimmedText) {
+      return
     }
+
+    if (isLoading && trimmedText.toLowerCase() !== 'stop') {
+      return
+    }
+
+    setInput('')
+    await submitText(trimmedText)
+  }
+
+  const renderedMessageIds = new Set(messages.map((message) => message.id))
+  const unanchoredLocalEntries = localEntries.filter(
+    (entry) => !entry.afterMessageId || !renderedMessageIds.has(entry.afterMessageId),
+  )
+
+  function renderLocalEntry(entry: LocalTerminalEntry) {
+    return (
+      <div key={entry.id} className="mb-4">
+        {entry.command && (
+          <div className="mb-4 text-foreground">
+            <span className="text-muted-foreground">segov@terminal:~$ </span>
+            <span>{entry.command}</span>
+          </div>
+        )}
+        <div className="ama-markdown whitespace-pre-line text-foreground">{entry.output}</div>
+      </div>
+    )
   }
 
   return (
     <div className="min-h-screen flex flex-col">
       <Navbar />
 
-      <div className="flex-1 container mx-auto px-4 py-8 flex flex-col">
+      <main id="main-content" className="flex-1 container mx-auto px-4 py-8 flex flex-col">
+        <h1 className="sr-only">Ask Me Anything</h1>
         <div className="terminal-window flex-1 flex flex-col">
           <div
             role="region"
@@ -505,33 +533,43 @@ export default function AMAPage() {
                 status === 'streaming' &&
                 message.role === 'assistant' &&
                 messageIndex === messages.length - 1
+              const attachedLocalEntries = localEntries.filter(
+                (entry) => entry.afterMessageId === message.id,
+              )
+              const shouldRenderMessage = message.role !== 'assistant' || Boolean(text.trim())
 
-              if (message.role === 'assistant' && !text.trim()) {
+              if (!shouldRenderMessage && attachedLocalEntries.length === 0) {
                 return null
               }
 
               return (
-                <div key={message.id} className="mb-4">
-                  {message.role === 'user' ? (
-                    <div className="text-foreground">
-                      <span className="text-muted-foreground">segov@terminal:~$ </span>
-                      <span>{text}</span>
+                <React.Fragment key={message.id}>
+                  {shouldRenderMessage && (
+                    <div className="mb-4">
+                      {message.role === 'user' ? (
+                        <div className="text-foreground">
+                          <span className="text-muted-foreground">segov@terminal:~$ </span>
+                          <span>{text}</span>
+                        </div>
+                      ) : (
+                        <Streamdown
+                          className="ama-markdown whitespace-pre-line text-foreground"
+                          disallowedElements={['img']}
+                          isAnimating={isStreamingAssistantMessage}
+                          mode={isStreamingAssistantMessage ? 'streaming' : 'static'}
+                          skipHtml
+                          urlTransform={transformMarkdownUrl}
+                        >
+                          {text}
+                        </Streamdown>
+                      )}
                     </div>
-                  ) : (
-                    <Streamdown
-                      className="ama-markdown whitespace-pre-line text-foreground"
-                      disallowedElements={['img']}
-                      isAnimating={isStreamingAssistantMessage}
-                      mode={isStreamingAssistantMessage ? 'streaming' : 'static'}
-                      skipHtml
-                      urlTransform={transformMarkdownUrl}
-                    >
-                      {text}
-                    </Streamdown>
                   )}
-                </div>
+                  {attachedLocalEntries.map(renderLocalEntry)}
+                </React.Fragment>
               )
             })}
+            {unanchoredLocalEntries.map(renderLocalEntry)}
             {promptSuggestions.length > 0 && (
               <div className="mb-4 flex flex-wrap gap-2">
                 {promptSuggestions.map((suggestion) => (
@@ -569,7 +607,9 @@ export default function AMAPage() {
           <form onSubmit={handleSubmit} className="border-t border-border/30 p-4">
             <div className="flex flex-col gap-3 md:flex-row md:items-center">
               <div className="flex min-w-0 flex-1 items-center">
-                <span className="text-foreground mr-2">$</span>
+                <span className="text-foreground mr-2" aria-hidden="true">
+                  $
+                </span>
                 <input
                   aria-label="Ask a question"
                   type="text"
@@ -581,12 +621,20 @@ export default function AMAPage() {
               </div>
               <div className="flex shrink-0 items-center gap-2">
                 <button
+                  type="submit"
+                  disabled={isLoading || !input.trim()}
+                  className="inline-flex items-center gap-1 rounded border border-border/30 px-2 py-1 text-xs text-muted-foreground transition-colors hover:border-border hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <CornerDownLeft size={12} aria-hidden="true" />
+                  Send
+                </button>
+                <button
                   type="button"
                   onClick={stop}
                   disabled={!canStop}
                   className="inline-flex items-center gap-1 rounded border border-border/30 px-2 py-1 text-xs text-muted-foreground transition-colors hover:border-border hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  <Square size={12} />
+                  <Square size={12} aria-hidden="true" />
                   Stop
                 </button>
                 <button
@@ -595,7 +643,7 @@ export default function AMAPage() {
                   disabled={!canRetry}
                   className="inline-flex items-center gap-1 rounded border border-border/30 px-2 py-1 text-xs text-muted-foreground transition-colors hover:border-border hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  <RotateCcw size={12} />
+                  <RotateCcw size={12} aria-hidden="true" />
                   Retry
                 </button>
                 <button
@@ -604,7 +652,7 @@ export default function AMAPage() {
                   disabled={!canClear}
                   className="inline-flex items-center gap-1 rounded border border-border/30 px-2 py-1 text-xs text-muted-foreground transition-colors hover:border-border hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  <Trash2 size={12} />
+                  <Trash2 size={12} aria-hidden="true" />
                   Clear
                 </button>
               </div>
@@ -615,7 +663,7 @@ export default function AMAPage() {
           Conversations are stored server-side and may be reviewed or used to improve this chatbot.
           Do not submit sensitive personal information.
         </p>
-      </div>
+      </main>
     </div>
   )
 }

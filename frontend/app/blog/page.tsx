@@ -3,7 +3,17 @@ import Image from 'next/image'
 import Link from 'next/link'
 import { Navbar } from '@/components/navbar'
 import { getBlogPosts, type BlogPost } from '@/lib/blog-content'
-import { format } from 'date-fns'
+
+const blogDateFormatter = new Intl.DateTimeFormat('en-US', {
+  month: 'long',
+  day: 'numeric',
+  year: 'numeric',
+  timeZone: 'UTC',
+})
+
+function formatBlogDate(date: string): string {
+  return blogDateFormatter.format(new Date(date))
+}
 
 export const metadata: Metadata = {
   title: 'Blog | Jonathan Segovia',
@@ -36,7 +46,7 @@ export default async function BlogPage() {
     <div className="min-h-screen flex flex-col">
       <Navbar />
 
-      <div className="container mx-auto px-4 py-12">
+      <main id="main-content" className="container mx-auto px-4 py-12">
         <div className="terminal-container max-w-4xl mx-auto">
           <div className="terminal-header">
             <h1 className="terminal-title">Blog</h1>
@@ -47,7 +57,7 @@ export default async function BlogPage() {
           </div>
 
           {error ? (
-            <div className="mt-8 p-4 border border-red-500/30 bg-red-500/10 text-red-400 rounded">
+            <div className="mt-8 p-4 border border-destructive/30 bg-destructive/10 text-destructive rounded">
               <p>{error}</p>
             </div>
           ) : posts.length === 0 ? (
@@ -57,7 +67,6 @@ export default async function BlogPage() {
           ) : (
             <div className="space-y-8 mt-8">
               {posts.map((post) => {
-                const publishedDate = new Date(post.publishedDate)
                 const readingTime = calculateReadingTime(post.content)
 
                 return (
@@ -77,13 +86,13 @@ export default async function BlogPage() {
                       <div className="md:w-2/3">
                         <h2 className="text-xl font-bold mb-2">{post.title}</h2>
 
-                        <div className="flex items-center text-muted-foreground/70 mb-3">
-                          <span>{format(publishedDate, 'MMMM d, yyyy')}</span>
+                        <div className="flex items-center text-muted-foreground mb-3">
+                          <span>{formatBlogDate(post.publishedDate)}</span>
                           <span className="mx-2">•</span>
                           <span>{readingTime} min read</span>
                         </div>
 
-                        <p className="text-muted-foreground/80">{post.excerpt}</p>
+                        <p className="text-muted-foreground">{post.excerpt}</p>
                       </div>
                     </div>
                   </Link>
@@ -92,7 +101,7 @@ export default async function BlogPage() {
             </div>
           )}
         </div>
-      </div>
+      </main>
     </div>
   )
 }
