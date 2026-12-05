@@ -1,4 +1,5 @@
 """Content-addressed local artifacts. Hashes detect change; review is an explicit human decision."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -25,9 +26,11 @@ def digest(value):
 
 def file_hash(path):
     result = hashlib.sha256()
+    buffer = bytearray(8 * 1024 * 1024)
+    view = memoryview(buffer)
     with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            result.update(block)
+        while read_bytes := stream.readinto(buffer):
+            result.update(view[:read_bytes])
     return result.hexdigest()
 
 
@@ -73,10 +76,25 @@ def write(path, value):
 
 def verify_files(root, files):
     root = Path(root).resolve()
+    targets = []
     for name, expected in files.items():
         target = (root / name).resolve()
-        if not target.is_relative_to(root) or target == root or file_hash(target) != expected:
+        if not target.is_relative_to(root) or target == root:
             raise ValueError(f"artifact file changed: {name}")
+        targets.append((name, target, expected))
+    if len(targets) <= 1:
+        for name, target, expected in targets:
+            if file_hash(target) != expected:
+                raise ValueError(f"artifact file changed: {name}")
+        return
+    with ThreadPoolExecutor(max_workers=min(8, len(targets))) as executor:
+        checks = [
+            (name, executor.submit(file_hash, target), expected)
+            for name, target, expected in targets
+        ]
+        for name, future, expected in checks:
+            if future.result() != expected:
+                raise ValueError(f"artifact file changed: {name}")
 
 
 def has_tool_availability_policy(entry):

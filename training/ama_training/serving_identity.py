@@ -92,6 +92,8 @@ def build_server_command(model_dir, template_path, port=8000, served_name="ama")
         str(config["gpu_memory_utilization"]),
         "--chat-template",
         str(template_path),
+        "--safetensors-load-strategy",
+        "prefetch",
         "--port",
         str(port),
     ]

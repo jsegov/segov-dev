@@ -52,6 +52,7 @@ def test_serving_command_uses_verified_identity_and_exact_parser_settings(tmp_pa
     }
     assert "--enable-force-include-usage" in command
     assert "--enable-auto-tool-choice" in command
+    assert command[command.index("--safetensors-load-strategy") + 1] == "prefetch"
     (root / "model.safetensors").write_text("changed weights")
     with pytest.raises(ValueError, match="artifact file changed"):
         build_server_command(root, template)

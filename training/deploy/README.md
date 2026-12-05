@@ -115,41 +115,61 @@ primer, and record that restore time as the deployment's scale-to-zero gate.
 This keeps `min_containers=0`; do not change the application to an always-on
 worker just to pass the gate.
 
-### Cold starts — GPU memory snapshots + vLLM sleep mode
+### Cold starts — GPU memory snapshots + vLLM sleep mode + baked caches
 
-The app scales to zero and mitigates cold starts with Modal's GPU memory
-snapshot recipe (their official `lfm_snapshot` pattern): vLLM boots, warms, and
-`/sleep`s (level 1) inside `@modal.enter(snap=True)`, so the snapshot captures a
-fully-initialized engine; restores just `/wake_up`. Reference numbers from
-Modal: a 3B went ~118s → ~12s median cold start. Design points:
+The app scales to zero (`min_containers=0`) and combines Modal GPU memory
+snapshots, image-baked compile/Triton caches, and vLLM Level-1 `/sleep`: at
+image build time (`Image.run_function`), `vllm_image` pre-warms
+`torch.compile`, TorchInductor, and Triton/FLA kernels into `/opt/ama-cache/*`;
+at `@modal.enter(snap=True)`, `_stage_baked_caches()` copies those caches into
+local `/tmp/*`, boots vLLM, warms plain + structured-output (`json_schema`) +
+tool-calling paths, and calls `POST /sleep?level=1` (~8 GiB offloaded to CPU
+RAM, warmup KV discarded) before snapshot capture. On restore, `@modal.enter(snap=False)`
+wakes the engine in `~0.5s`. Measured benchmarks (Qwen3.5-4B, 32k context):
 
-- **No `--enforce-eager`.** Compile + CUDA-graph cost is paid once at snapshot
-  creation; eager mode costs ~3x decode throughput on a small model. (This also
-  makes the persisted `/root/.cache/vllm` compile cache meaningful — under
-  eager mode it was inert.) CUDA graphs are captured only at real batch sizes
-  (`cudagraph_capture_sizes: [1,2,4,8]`, matching `max_inputs=8`). The cache is
-  a deployment-specific, effectively immutable Volume; bump
-  `VLLM_CACHE_VOLUME_NAME` when the model, vLLM, or compilation flags change.
-  Do not clear it in place while a snapshot is live because Volume mutations
-  do not invalidate Modal memory snapshots.
+- **Baseline L4 (`v6`, unset `cpu`/`memory`, RW cache Volume):** cold-build
+  `411.9s` (`~464s` E2E, including `121s` FlashInfer `nvcc` sampler JIT and
+  `174s` compile/warmup on `cpu=0.125`), steady restore `9.24–32.67s` E2E
+  (`18.49s` median), `28.8 tok/s` warm decode.
+- **Optimized L4 (`L3`, `cpu=8.0`, image-baked caches, `VLLM_USE_FLASHINFER_SAMPLER=0`,
+  `read_only=True` `ama-merged`):** cold-build `81.2s` (`5.1x` faster),
+  steady restore `6.81–23.11s` (`10.99s` median on `/health`-first polling),
+  `28.8 tok/s` warm decode.
+- **Winning A10 (`G3`, `gpu="A10"`, `cpu=8.0`, `memory=24576`, image-baked caches,
+  Level-1 sleep):** cold-build `53.7s` (`104–115s` E2E, `7.7x` faster server
+  build), steady restore **`6.46–11.80s` E2E (`8.18s` median, `0.46–0.61s` wake)**,
+  and **`51.8 tok/s` warm decode** (1.8x faster than L4, matching L40S steady
+  restore `7.40–10.39s` at half the hourly rate).
+- **Level-2 sleep (`/sleep?level=2` + `reload_weights`)** shrank snapshot capture
+  (`15.6s` vs `40–44s`), but 9P `reload_weights` (`2.7–5.2s`) made restores
+  slower end-to-end (`8.76–17.81s` on A10) than Level-1 (`~0.5s` CPU→GPU wake).
+
+Design points:
+
+- **No `--enforce-eager`.** Compile + CUDA-graph cost is paid at image/snapshot
+  build; eager mode costs ~3x decode throughput on a small model.
+- **Image-baked caches + `/tmp`, no RW cache Volume.** RW Volumes use async
+  background commits and can trigger silent 9P `vfs.CompleteRestore()` snapshot
+  fallbacks. `ama-merged` is mounted `read_only=True` and caches live in `/opt/ama-cache`
+  → `/tmp`.
+- **`VLLM_USE_FLASHINFER_SAMPLER=0`.** Eliminates an ~83–121s cold-boot `nvcc`/`ninja`
+  JIT compile for FlashInfer's sampler (attention still uses FlashAttention v2
+  and GDN still uses Triton/FLA).
 - **`min_containers=0`.** The service remains scale-to-zero; snapshots reduce
-  restoration work without paying for an always-on L4.
+  restoration work without paying for an always-on GPU.
 - **`scaledown_window=600`.** The 60s default is chat-hostile — a visitor who
   pauses two minutes to read an answer eats a mid-conversation cold start.
-  10 idle minutes on an L4 costs pennies at personal-site traffic.
-- **First 2–3 cold boots after EVERY deploy are slow** — snapshots build over
-  the first boots. Don't judge cold-start latency until ~boot 4.
-- **L4 + GPU snapshots is unverified** (alpha feature, NVIDIA driver 570+ gate;
-  Modal's examples use A10/H100). If snapshot creation fails on L4, flip
-  `gpu="L4"` → `"A10"` (same 24GB class, snapshot-proven).
+  10 idle minutes on an A10 costs pennies at personal-site traffic.
+- **First 1–3 cold boots per worker SKU after EVERY deploy build snapshots** —
+  don't judge steady-state latency until each host SKU has a captured snapshot.
 - **Wake-ahead:** the chat UI fires a fire-and-forget `POST /api/chat/wake` on
   mount; the Next.js route (server-side, so it can hold the proxy-auth headers)
   pings `<base>/models`, booting the container while the visitor types their
   first message. `@app.server` returns a retryable 503 while a container is
   restoring; if the visitor submits before it is ready, the chat route polls
-  that state and bounded client timeouts with backoff, sharing one 285-second
-  budget between readiness and generation. The AI SDK's own model-call retries
-  are disabled on this path so a single cold worker does not receive three
+  that state and bounded client timeouts with backoff capped at 1s, sharing one
+  285-second budget between readiness and generation. The AI SDK's own model-call
+  retries are disabled on this path so a single cold worker does not receive three
   duplicate completion requests. No silent fallback to a gateway model —
   substituting a different model while ours warms would defeat the point of
   serving the fine-tune.
@@ -269,5 +289,6 @@ deployment remain explicit operator operations.
   relatively recent — vLLM Qwen3-Next lineage).
 - `@app.server` API and `nvidia/cuda:12.9.0` base in your installed `modal`
   version. Verify the emitted `.modal.direct` URL after each deployment.
-- L4 per-second price; GPU memory snapshots (cold-start mitigation) are
-  experimental — verify L4 support before enabling.
+- `A10` (`$0.99/hr`) vs `L4` (`$0.74/hr`) per-second price; both support GPU memory
+  snapshots cleanly (`modal==1.5.5`), with `A10` delivering 1.8x faster decode and
+  faster steady-state restores (`~8.18s` median E2E).
