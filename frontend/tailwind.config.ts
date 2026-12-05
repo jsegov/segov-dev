@@ -3,12 +3,9 @@ import tailwindcssAnimate from 'tailwindcss-animate'
 const config = {
   darkMode: ['class'],
   content: [
-    './pages/**/*.{ts,tsx}',
     './components/**/*.{ts,tsx}',
     './app/**/*.{ts,tsx}',
-    './src/**/*.{ts,tsx}',
     './node_modules/streamdown/dist/*.js',
-    '*.{js,ts,jsx,tsx,mdx}',
   ],
   theme: {
     container: {
@@ -60,7 +57,6 @@ const config = {
         sm: 'calc(var(--radius) - 4px)',
       },
       fontFamily: {
-        sans: ['var(--font-sans)'],
         mono: ['var(--font-mono)'],
       },
       keyframes: {

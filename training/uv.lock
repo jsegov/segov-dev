@@ -1,5 +1,5 @@
 version = 1
-revision = 2
+revision = 3
 requires-python = ">=3.11, <3.14"
 resolution-markers = [
     "python_full_version >= '3.12' and sys_platform == 'win32'",
@@ -114,29 +114,31 @@ name = "ama-training"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "chz" },
+    { name = "modal" },
     { name = "rfc8785" },
     { name = "tinker" },
     { name = "tinker-cookbook", extra = ["inkling"] },
+    { name = "transformers" },
 ]
 
 [package.dev-dependencies]
 dev = [
-    { name = "modal" },
     { name = "pytest" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "chz", specifier = ">=0.4.0" },
+    { name = "modal", specifier = ">=1.0,<2" },
     { name = "rfc8785", specifier = ">=0.1.4,<1" },
     { name = "tinker", specifier = ">=0.24.0" },
     { name = "tinker-cookbook", extras = ["inkling"], specifier = ">=0.5.3" },
+    { name = "transformers", specifier = ">=5.5.0" },
 ]
 
 [package.metadata.requires-dev]
-dev = [
-    { name = "modal", specifier = ">=1.0,<2" },
-    { name = "pytest", specifier = ">=8.0" },
-]
+dev = [{ name = "pytest", specifier = ">=8.0" }]
 
 [[package]]
 name = "annotated-doc"

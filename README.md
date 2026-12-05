@@ -68,7 +68,6 @@ pnpm test
 pnpm build
 pnpm --filter frontend test:browser:install
 pnpm --filter frontend test:browser
-pnpm --filter ama-training test
 uv run --project training --group dev python -m pytest training/tests
 ```
 

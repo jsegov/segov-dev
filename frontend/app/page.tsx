@@ -36,7 +36,10 @@ export default async function Home() {
     <div className="min-h-screen flex flex-col">
       <Navbar />
 
-      <div className="flex-1 container mx-auto px-4 py-12 flex flex-col justify-center">
+      <main
+        id="main-content"
+        className="flex-1 container mx-auto px-4 py-12 flex flex-col justify-center"
+      >
         <div className="terminal-container max-w-3xl mx-auto">
           <div className="space-y-6">
             <div className="terminal-line">
@@ -70,7 +73,7 @@ export default async function Home() {
                     <Link
                       key={item.name}
                       href={item.path}
-                      className="text-blue-400 hover:underline"
+                      className="text-blue-700 dark:text-blue-400 hover:underline"
                     >
                       {item.name}/
                     </Link>
@@ -91,7 +94,7 @@ export default async function Home() {
                       href={link.url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="text-blue-400 hover:underline flex items-center"
+                      className="text-blue-700 dark:text-blue-400 hover:underline flex items-center"
                       aria-label={link.name}
                     >
                       {link.icon}
@@ -108,7 +111,7 @@ export default async function Home() {
             </div>
           </div>
         </div>
-      </div>
+      </main>
     </div>
   )
 }

@@ -107,6 +107,8 @@ export function createAmaEmptyCompletionRetryMiddleware(
     wrapStream: async ({ doStream, model }) => {
       const initialResult = await doStream()
       let activeReader: ReadableStreamDefaultReader<AmaStreamPart> | undefined
+      let cancelled = false
+      let cancelReason: unknown
 
       return {
         ...initialResult,
@@ -115,40 +117,58 @@ export function createAmaEmptyCompletionRetryMiddleware(
             let result = initialResult
 
             try {
-              for (let attempt = 0; ; attempt += 1) {
+              for (let attempt = 0; !cancelled; attempt += 1) {
                 const bufferedParts: AmaStreamPart[] = []
                 let hasContent = false
                 let hasError = false
                 let finishPart: AmaFinishPart | undefined
-                activeReader = result.stream.getReader()
+                const reader = result.stream.getReader()
+                activeReader = reader
 
-                while (true) {
-                  const { done, value } = await activeReader.read()
-                  if (done) {
-                    break
-                  }
-
-                  if (value.type === 'finish') {
-                    finishPart = value
-                  }
-
-                  if (value.type === 'error') {
-                    hasError = true
-                  }
-
-                  if (!hasContent) {
-                    bufferedParts.push(value)
-                    hasContent = hasStreamedContent(value) || hasError
-
-                    if (hasContent) {
-                      for (const bufferedPart of bufferedParts) {
-                        controller.enqueue(bufferedPart)
-                      }
+                try {
+                  while (!cancelled) {
+                    const { done, value } = await reader.read()
+                    if (done || cancelled) {
+                      break
                     }
-                    continue
-                  }
 
-                  controller.enqueue(value)
+                    if (value.type === 'finish') {
+                      finishPart = value
+                    }
+
+                    if (value.type === 'error') {
+                      hasError = true
+                    }
+
+                    if (!hasContent) {
+                      bufferedParts.push(value)
+                      hasContent = hasStreamedContent(value) || hasError
+
+                      if (hasContent) {
+                        for (const bufferedPart of bufferedParts) {
+                          if (cancelled) {
+                            return
+                          }
+                          controller.enqueue(bufferedPart)
+                        }
+                      }
+                      continue
+                    }
+
+                    if (cancelled) {
+                      return
+                    }
+                    controller.enqueue(value)
+                  }
+                } finally {
+                  if (activeReader === reader) {
+                    activeReader = undefined
+                    reader.releaseLock()
+                  }
+                }
+
+                if (cancelled) {
+                  return
                 }
 
                 if (hasContent) {
@@ -160,9 +180,14 @@ export function createAmaEmptyCompletionRetryMiddleware(
                 // separately from the successful-but-empty response handled here.
                 if (!finishPart) {
                   for (const bufferedPart of bufferedParts) {
+                    if (cancelled) {
+                      return
+                    }
                     controller.enqueue(bufferedPart)
                   }
-                  controller.close()
+                  if (!cancelled) {
+                    controller.close()
+                  }
                   return
                 }
 
@@ -175,13 +200,15 @@ export function createAmaEmptyCompletionRetryMiddleware(
                     finishReason: finishPart.finishReason.raw,
                     outputTokens: finishPart.usage.outputTokens.total,
                   })
-                  controller.enqueue({
-                    type: 'error',
-                    error: new NoOutputGeneratedError({
-                      message: EMPTY_COMPLETION_ERROR_MESSAGE,
-                    }),
-                  })
-                  controller.close()
+                  if (!cancelled) {
+                    controller.enqueue({
+                      type: 'error',
+                      error: new NoOutputGeneratedError({
+                        message: EMPTY_COMPLETION_ERROR_MESSAGE,
+                      }),
+                    })
+                    controller.close()
+                  }
                   return
                 }
 
@@ -192,14 +219,35 @@ export function createAmaEmptyCompletionRetryMiddleware(
                   finishReason: finishPart.finishReason.raw,
                   outputTokens: finishPart.usage.outputTokens.total,
                 })
-                result = await doStream()
+                const nextResult = await doStream()
+                if (cancelled) {
+                  const retryReader = nextResult.stream.getReader()
+                  try {
+                    await retryReader.cancel(cancelReason).catch(() => undefined)
+                  } finally {
+                    retryReader.releaseLock()
+                  }
+                  return
+                }
+                result = nextResult
               }
             } catch (error) {
-              controller.error(error)
+              if (!cancelled) {
+                controller.error(error)
+              }
             }
           },
           cancel(reason) {
-            return activeReader?.cancel(reason)
+            cancelled = true
+            cancelReason = reason
+            const reader = activeReader
+            activeReader = undefined
+            if (!reader) {
+              return undefined
+            }
+            return reader.cancel(reason).finally(() => {
+              reader.releaseLock()
+            })
           },
         }),
       }

@@ -127,11 +127,14 @@ export async function waitForAmaInferenceEndpoint(
     }
 
     const delayBudgetMs = deadline - Date.now()
-    if (delayBudgetMs <= 0) {
+    if (delayBudgetMs <= 0 || delayBudgetMs <= nextDelayMs) {
       return 'timed_out'
     }
 
-    await delay(Math.min(nextDelayMs, delayBudgetMs), options.signal)
+    await delay(nextDelayMs, options.signal)
+    if (deadline - Date.now() <= 0) {
+      return 'timed_out'
+    }
     nextDelayMs = Math.min(Math.max(nextDelayMs * 2, 1), maxDelayMs)
   }
 }

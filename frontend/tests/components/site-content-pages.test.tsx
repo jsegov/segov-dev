@@ -86,6 +86,7 @@ describe('pages backed by Edge Config content', () => {
 
     expect(screen.getByText('Software Engineer')).toBeInTheDocument()
     expect(screen.getByText('Example Co')).toBeInTheDocument()
+    expect(screen.getByText('Jan 2024 - Present')).toBeInTheDocument()
     expect(screen.getByText('Built systems.')).toBeInTheDocument()
   })
 

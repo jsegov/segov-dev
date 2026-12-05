@@ -27,7 +27,7 @@ export default async function ProjectsPage() {
     <div className="min-h-screen flex flex-col">
       <Navbar />
 
-      <div className="container mx-auto px-4 py-12">
+      <main id="main-content" className="container mx-auto px-4 py-12">
         <div className="terminal-container max-w-4xl mx-auto">
           <div className="terminal-header">
             <h1 className="terminal-title">Projects</h1>
@@ -97,7 +97,7 @@ export default async function ProjectsPage() {
             </div>
           )}
         </div>
-      </div>
+      </main>
     </div>
   )
 }

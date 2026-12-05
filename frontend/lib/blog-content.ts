@@ -1,3 +1,4 @@
+import { cache } from 'react'
 import matter from 'gray-matter'
 import { get as getBlob, list } from '@vercel/blob'
 
@@ -156,7 +157,7 @@ export async function getBlogPosts(): Promise<BlogPost[]> {
   return getValidatedBlogPosts(prefix)
 }
 
-export async function getBlogPostBySlug(slug: string): Promise<BlogPost | null> {
+export const getBlogPostBySlug = cache(async (slug: string): Promise<BlogPost | null> => {
   const prefix = normalizeBlogPrefix(process.env.BLOB_BLOG_PREFIX)
   const trimmedSlug = slug.trim()
 
@@ -165,7 +166,7 @@ export async function getBlogPostBySlug(slug: string): Promise<BlogPost | null> 
   }
 
   return fetchBlogPostFromPathname(`${prefix}${trimmedSlug}.md`)
-}
+})
 
 export async function getAllBlogSlugs(): Promise<string[]> {
   const prefix = normalizeBlogPrefix(process.env.BLOB_BLOG_PREFIX)

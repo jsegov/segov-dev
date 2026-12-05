@@ -12,6 +12,7 @@ describe('wakeAmaInferenceEndpoint', () => {
 
   afterEach(() => {
     globalThis.fetch = originalFetch
+    vi.useRealTimers()
     vi.restoreAllMocks()
   })
 
@@ -161,5 +162,39 @@ describe('wakeAmaInferenceEndpoint', () => {
 
     await expect(wakeAmaInferenceEndpoint()).resolves.toBe('failed')
     expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it('returns timed_out immediately when remaining delay budget cannot cover the next backoff delay', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))
+    process.env.AMA_INFERENCE_BASE_URL = 'https://example.modal.direct/v1'
+    const fetchSpy = vi.fn().mockResolvedValue({ ok: false, status: 503 })
+    globalThis.fetch = fetchSpy as unknown as typeof fetch
+
+    const resultPromise = waitForAmaInferenceEndpoint({
+      timeoutMs: 400,
+      initialDelayMs: 500,
+    })
+
+    await expect(resultPromise).resolves.toBe('timed_out')
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not fire a doomed 1ms probe when later exponential backoff exhausts the deadline', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))
+    process.env.AMA_INFERENCE_BASE_URL = 'https://example.modal.direct/v1'
+    const fetchSpy = vi.fn().mockResolvedValue({ ok: false, status: 503 })
+    globalThis.fetch = fetchSpy as unknown as typeof fetch
+
+    const resultPromise = waitForAmaInferenceEndpoint({
+      timeoutMs: 800,
+      initialDelayMs: 300,
+    })
+
+    await vi.advanceTimersByTimeAsync(300)
+
+    await expect(resultPromise).resolves.toBe('timed_out')
+    expect(fetchSpy).toHaveBeenCalledTimes(2)
   })
 })

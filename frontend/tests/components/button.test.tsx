@@ -1,7 +1,9 @@
 import React from 'react'
-import { describe, it, expect } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { afterEach, describe, it, expect, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { Button } from '@/components/ui/button'
+
+afterEach(cleanup)
 
 describe('Button', () => {
   it('renders with default props', () => {
@@ -30,13 +32,12 @@ describe('Button', () => {
     expect(button).toBeInTheDocument()
   })
 
-  it('handles click events', async () => {
-    const handleClick = () => {
-      // Mock click handler
-    }
+  it('handles click events', () => {
+    const handleClick = vi.fn()
     render(<Button onClick={handleClick}>Click Handler</Button>)
     const button = screen.getByRole('button', { name: /click handler/i })
-    expect(button).toBeInTheDocument()
+    fireEvent.click(button)
+    expect(handleClick).toHaveBeenCalledTimes(1)
   })
 
   it('is disabled when disabled prop is true', () => {

@@ -408,7 +408,15 @@ describe('AMA page', () => {
     expect(unsafeAnchor?.getAttribute('href') ?? '').not.toMatch(/^javascript:/i)
   })
 
-  it('submits user prompt through useChat sendMessage', async () => {
+  it('submits user prompt through useChat sendMessage and clears input immediately', async () => {
+    let resolveSend!: () => void
+    sendMessageMock.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSend = resolve
+        }),
+    )
+
     render(<AMAPage />)
 
     const input = screen.getByRole('textbox')
@@ -416,6 +424,27 @@ describe('AMA page', () => {
     fireEvent.submit(input.closest('form')!)
 
     expect(sendMessageMock).toHaveBeenCalledWith({ text: 'Tell me about your work.' })
+    expect(input).toHaveValue('')
+
+    resolveSend()
+  })
+
+  it('exposes a semantic h1 heading and supports submitting via the Send button', () => {
+    render(<AMAPage />)
+
+    expect(screen.getByRole('heading', { level: 1, name: 'Ask Me Anything' })).toBeInTheDocument()
+
+    const sendButton = screen.getByRole('button', { name: 'Send' })
+    expect(sendButton).toBeDisabled()
+
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: 'Tell me about your projects.' } })
+    expect(sendButton).toBeEnabled()
+
+    fireEvent.click(sendButton)
+
+    expect(sendMessageMock).toHaveBeenCalledWith({ text: 'Tell me about your projects.' })
+    expect(input).toHaveValue('')
   })
 
   it('names the prompt and announces completed responses without announcing streamed tokens', () => {
@@ -532,22 +561,62 @@ describe('AMA page', () => {
     expect(sendMessageMock).toHaveBeenCalledWith({ text: 'Tell me about your career' })
   })
 
-  it('handles help locally without sending a chat request', () => {
+  it('handles help locally without mutating useChat history, storage, or Retry state', () => {
+    useChatMock.mockReturnValue({
+      status: 'ready',
+      error: undefined,
+      clearError: clearErrorMock,
+      regenerate: regenerateMock,
+      sendMessage: sendMessageMock,
+      setMessages: setMessagesMock,
+      stop: stopMock,
+      messages: [
+        {
+          id: 'initial',
+          role: 'assistant',
+          parts: [
+            {
+              type: 'text',
+              text: 'segov@terminal:~$ ./ama \nAsk me anything about my work and projects.',
+            },
+          ],
+        },
+      ],
+    })
+
     render(<AMAPage />)
 
     const input = screen.getByRole('textbox')
     fireEvent.change(input, { target: { value: 'help' } })
     fireEvent.submit(input.closest('form')!)
 
+    expect(input).toHaveValue('')
     expect(sendMessageMock).not.toHaveBeenCalled()
-    expect(setMessagesMock).toHaveBeenCalledWith(
-      expect.arrayContaining([
-        expect.objectContaining({
-          role: 'assistant',
-          parts: [expect.objectContaining({ text: expect.stringContaining('Commands:') })],
-        }),
-      ]),
+    expect(setMessagesMock).not.toHaveBeenCalled()
+    expect(window.localStorage.getItem(storageKey)).toBeNull()
+    expect(screen.getByRole('region', { name: 'Conversation' })).toHaveTextContent('Commands:')
+    expect(screen.getByRole('status')).toHaveTextContent('Commands:')
+    expect(screen.getByRole('button', { name: /retry/i })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /clear/i })).toBeEnabled()
+
+    fireEvent.click(screen.getByRole('button', { name: /clear/i }))
+    expect(screen.getByRole('region', { name: 'Conversation' })).not.toHaveTextContent('Commands:')
+  })
+
+  it('keeps local retry error output out of useChat history', () => {
+    render(<AMAPage />)
+
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: 'retry' } })
+    fireEvent.submit(input.closest('form')!)
+
+    expect(regenerateMock).not.toHaveBeenCalled()
+    expect(sendMessageMock).not.toHaveBeenCalled()
+    expect(setMessagesMock).not.toHaveBeenCalled()
+    expect(screen.getByRole('region', { name: 'Conversation' })).toHaveTextContent(
+      'No previous prompt to retry.',
     )
+    expect(screen.getByRole('button', { name: /retry/i })).toBeDisabled()
   })
 
   it('clears local session state with clear command', () => {

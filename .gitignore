@@ -27,9 +27,9 @@ lerna-debug.log*
 
 # Environment variables
 .env
-.env*.local
-.env.production
-.env.development
+.env.*
+!.env.example
+!frontend/.env.example
 
 # Vercel
 .vercel
@@ -68,8 +68,6 @@ pip-delete-this-directory.txt
 .coverage
 htmlcov/
 *.egg-info/
-dist/
-build/
 
 # Google Cloud
 vertex-ai-app-key.json

@@ -20,6 +20,9 @@ export function Navbar() {
   const mobileMenuId = useId()
   const menuButtonRef = useRef<HTMLButtonElement>(null)
 
+  const isActivePath = (itemPath: string) =>
+    pathname === itemPath || (itemPath !== '/' && pathname.startsWith(`${itemPath}/`))
+
   // Format the terminal prompt based on current path
   const getTerminalPrompt = () => {
     if (pathname === '/') {
@@ -51,16 +54,20 @@ export function Navbar() {
 
         {/* Desktop Navigation */}
         <div className="hidden md:flex items-center space-x-6">
-          {navItems.map((item) => (
-            <Link
-              key={item.path}
-              href={item.path}
-              aria-current={pathname === item.path ? 'page' : undefined}
-              className={`nav-link ${pathname === item.path ? 'text-foreground font-bold' : 'text-muted-foreground'}`}
-            >
-              {item.name}
-            </Link>
-          ))}
+          {navItems.map((item) => {
+            const isActive = isActivePath(item.path)
+
+            return (
+              <Link
+                key={item.path}
+                href={item.path}
+                aria-current={isActive ? 'page' : undefined}
+                className={`nav-link ${isActive ? 'text-foreground font-bold' : 'text-muted-foreground'}`}
+              >
+                {item.name}
+              </Link>
+            )
+          })}
           <ThemeToggle />
         </div>
 
@@ -88,17 +95,21 @@ export function Navbar() {
           className="md:hidden absolute top-full left-0 right-0 bg-background border-t border-border/30 py-4 shadow-lg"
         >
           <div className="container mx-auto flex flex-col space-y-4 px-4">
-            {navItems.map((item) => (
-              <Link
-                key={item.path}
-                href={item.path}
-                aria-current={pathname === item.path ? 'page' : undefined}
-                className={`nav-link ${pathname === item.path ? 'text-foreground font-bold' : 'text-muted-foreground'}`}
-                onClick={() => setIsMenuOpen(false)}
-              >
-                {item.name}
-              </Link>
-            ))}
+            {navItems.map((item) => {
+              const isActive = isActivePath(item.path)
+
+              return (
+                <Link
+                  key={item.path}
+                  href={item.path}
+                  aria-current={isActive ? 'page' : undefined}
+                  className={`nav-link ${isActive ? 'text-foreground font-bold' : 'text-muted-foreground'}`}
+                  onClick={() => setIsMenuOpen(false)}
+                >
+                  {item.name}
+                </Link>
+              )
+            })}
           </div>
         </div>
       )}

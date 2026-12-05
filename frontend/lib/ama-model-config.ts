@@ -134,6 +134,34 @@ export function parseAmaInferenceHeaders(
   return entries.length > 0 ? Object.fromEntries(entries) : undefined
 }
 
+export function parseAmaInferenceBaseUrl(
+  configuredUrl: string | undefined,
+  variableName: string,
+): string | undefined {
+  const raw = configuredUrl?.trim()
+
+  if (!raw) {
+    return undefined
+  }
+
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch {
+    throw new AmaModelConfigurationError(
+      `${variableName} must be a valid http:// or https:// URL. Received: "${raw}"`,
+    )
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new AmaModelConfigurationError(
+      `${variableName} must use http: or https: protocol. Received: "${raw}"`,
+    )
+  }
+
+  return raw
+}
+
 export function parseAmaReasoningEffort(
   configuredEffort: string | undefined,
   variableName: string,
@@ -159,7 +187,10 @@ export function parseAmaReasoningEffort(
 }
 
 export function getAmaModelConfig(): AmaModelConfig {
-  const inferenceBaseUrl = process.env.AMA_INFERENCE_BASE_URL?.trim()
+  const inferenceBaseUrl = parseAmaInferenceBaseUrl(
+    process.env.AMA_INFERENCE_BASE_URL,
+    'AMA_INFERENCE_BASE_URL',
+  )
 
   if (inferenceBaseUrl) {
     const model = process.env.AMA_DEPLOYMENT_MODEL?.trim()
@@ -213,9 +244,16 @@ export function createAmaInferenceModelConfig(options: {
   baseURL: string
   reasoningEffort?: string | number
 }): AmaModelConfig {
+  const baseURL = parseAmaInferenceBaseUrl(options.baseURL, 'AMA_INFERENCE_BASE_URL')
+  if (!baseURL) {
+    throw new AmaModelConfigurationError(
+      'AMA_INFERENCE_BASE_URL must be a valid http:// or https:// URL.',
+    )
+  }
+
   const config: AmaModelConfig = {
     model: options.model,
-    inference: { baseURL: options.baseURL },
+    inference: { baseURL },
   }
 
   if (options.reasoningEffort !== undefined) {
@@ -253,10 +291,12 @@ export function resolveAmaLanguageModel(
     return config.model
   }
 
+  const apiKey = process.env.AMA_INFERENCE_API_KEY?.trim() || undefined
+
   const provider = createOpenAICompatible({
     name: AMA_INFERENCE_PROVIDER_NAME,
     baseURL: config.inference.baseURL,
-    apiKey: process.env.AMA_INFERENCE_API_KEY,
+    apiKey,
     supportsStructuredOutputs: true,
     headers: parseAmaInferenceHeaders(process.env.AMA_INFERENCE_HEADERS, 'AMA_INFERENCE_HEADERS'),
     // SDK execution eligibility remains empty. Retain the inference model's

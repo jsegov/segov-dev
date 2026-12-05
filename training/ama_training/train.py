@@ -9,7 +9,7 @@ Any tinker_cookbook train.Config field can be overridden as key=value, e.g.:
 
     uv run python -m ama_training.train preset=qwen3.5-4b learning_rate=1e-4 num_epochs=1
 
-Presets encode the per-model table in docs/ama-fine-tuning-experiment.md:
+Presets encode the per-model table in training/README.md:
 renderer, export construction, and masking are one decision made together —
 the collapsed export trains every assistant message (valid because tml_v0
 renders history identically at train and inference time), while the per-turn

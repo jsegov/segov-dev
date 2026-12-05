@@ -5,7 +5,17 @@ import { notFound } from 'next/navigation'
 import { Navbar } from '@/components/navbar'
 import { MarkdownRenderer } from '@/components/markdown-renderer'
 import { getBlogPostBySlug, getAllBlogSlugs } from '@/lib/blog-content'
-import { format } from 'date-fns'
+
+const blogDateFormatter = new Intl.DateTimeFormat('en-US', {
+  month: 'long',
+  day: 'numeric',
+  year: 'numeric',
+  timeZone: 'UTC',
+})
+
+function formatBlogDate(date: string): string {
+  return blogDateFormatter.format(new Date(date))
+}
 
 export const revalidate = 86400 // Revalidate every 24 hours
 
@@ -49,14 +59,13 @@ export default async function BlogPostPage({ params }: { params: Promise<{ slug:
     notFound()
   }
 
-  const publishedDate = new Date(post.publishedDate)
   const readingTime = calculateReadingTime(post.content)
 
   return (
     <div className="min-h-screen flex flex-col">
       <Navbar />
 
-      <div className="container mx-auto px-4 py-12">
+      <main id="main-content" className="container mx-auto px-4 py-12">
         <div className="terminal-container max-w-4xl mx-auto">
           <div className="mb-6">
             <Link
@@ -71,7 +80,7 @@ export default async function BlogPostPage({ params }: { params: Promise<{ slug:
             <h1 className="text-3xl font-bold mb-4">{post.title}</h1>
 
             <div className="flex items-center text-sm text-muted-foreground mb-8 space-x-4 pb-4 border-b border-border/30">
-              <span>{format(publishedDate, 'MMMM d, yyyy')}</span>
+              <span>{formatBlogDate(post.publishedDate)}</span>
               <span className="mx-2">•</span>
               <span>{readingTime} min read</span>
             </div>
@@ -85,12 +94,12 @@ export default async function BlogPostPage({ params }: { params: Promise<{ slug:
               />
             </div>
 
-            <div className="prose prose-invert max-w-none">
+            <div className="max-w-none">
               <MarkdownRenderer content={post.content} />
             </div>
           </article>
         </div>
-      </div>
+      </main>
     </div>
   )
 }
