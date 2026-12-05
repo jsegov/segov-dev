@@ -6,7 +6,8 @@ import { useToast } from '@/hooks/use-toast'
 import { DefaultChatTransport } from 'ai'
 import { type UIMessage, useChat } from '@ai-sdk/react'
 import { CornerDownLeft, RotateCcw, Square, Trash2 } from 'lucide-react'
-import { Streamdown } from 'streamdown'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import { observeAmaSseResponse } from '@/lib/ama-sse-diagnostics'
 import {
   getAmaErrorPresentation,
@@ -553,16 +554,39 @@ export default function AMAPage() {
                           <span>{text}</span>
                         </div>
                       ) : (
-                        <Streamdown
+                        <div
                           className="ama-markdown whitespace-pre-line text-foreground"
-                          disallowedElements={['img']}
-                          isAnimating={isStreamingAssistantMessage}
-                          mode={isStreamingAssistantMessage ? 'streaming' : 'static'}
-                          skipHtml
-                          urlTransform={transformMarkdownUrl}
+                          data-streaming={isStreamingAssistantMessage ? 'true' : 'false'}
                         >
-                          {text}
-                        </Streamdown>
+                          <ReactMarkdown
+                            remarkPlugins={[remarkGfm]}
+                            disallowedElements={['img']}
+                            skipHtml
+                            urlTransform={(url) => transformMarkdownUrl(url) ?? ''}
+                            components={{
+                              a: ({ href, children, node: _node, ...props }) => {
+                                const safeHref = href ? transformMarkdownUrl(href) : null
+                                if (!safeHref) {
+                                  return <span>{children}</span>
+                                }
+                                const isExternal = /^[a-zA-Z][a-zA-Z\d+.-]*:/.test(safeHref)
+                                return (
+                                  <a
+                                    href={safeHref}
+                                    {...(isExternal
+                                      ? { target: '_blank', rel: 'noopener noreferrer' }
+                                      : {})}
+                                    {...props}
+                                  >
+                                    {children}
+                                  </a>
+                                )
+                              },
+                            }}
+                          >
+                            {text}
+                          </ReactMarkdown>
+                        </div>
                       )}
                     </div>
                   )}
