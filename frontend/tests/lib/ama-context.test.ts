@@ -1,7 +1,10 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { get as getBlob, list } from '@vercel/blob'
 import {
+  AMA_CONTEXT_CACHE_TTL_MS,
   AMA_CONTEXT_UNAVAILABLE_MESSAGE,
+  clearAmaContextCache,
+  MAX_AMA_CONTEXT_BLOB_BYTES,
   searchPersonalContextFromBlob,
   searchWorkContextFromBlob,
 } from '@/lib/ama-context'
@@ -14,15 +17,25 @@ vi.mock('@vercel/blob', () => ({
 const getBlobMock = vi.mocked(getBlob)
 const listBlobMock = vi.mocked(list)
 const consoleErrorMock = vi.spyOn(console, 'error').mockImplementation(() => {})
+const consoleWarnMock = vi.spyOn(console, 'warn').mockImplementation(() => {})
 
-function createListBlob(pathname: string, uploadedAt = '2025-01-01T00:00:00.000Z') {
+afterAll(() => {
+  consoleErrorMock.mockRestore()
+  consoleWarnMock.mockRestore()
+})
+
+function createListBlob(
+  pathname: string,
+  uploadedAt = '2025-01-01T00:00:00.000Z',
+  overrides: Partial<{ size: number; etag: string }> = {},
+) {
   return {
     pathname,
     url: `https://blob.example/${pathname}`,
     downloadUrl: `https://blob.example/download/${pathname}`,
-    size: 123,
+    size: overrides.size ?? 123,
     uploadedAt: new Date(uploadedAt),
-    etag: `${pathname}-etag`,
+    etag: overrides.etag ?? `${pathname}-etag`,
   }
 }
 
@@ -41,11 +54,13 @@ const cases = [
 describe.each(cases)('$label context search', ({ fn, prefix }) => {
   beforeEach(() => {
     vi.clearAllMocks()
+    clearAmaContextCache()
     consoleErrorMock.mockClear()
+    consoleWarnMock.mockClear()
   })
 
-  afterAll(() => {
-    consoleErrorMock.mockRestore()
+  afterEach(() => {
+    vi.useRealTimers()
   })
 
   it('lists paginated supported text blobs recursively and returns ranked matches', async () => {
@@ -104,6 +119,8 @@ describe.each(cases)('$label context search', ({ fn, prefix }) => {
     expect(result.matches[0]?.pathname).toBe(`${prefix}projects/autoresearch.MDX`)
     expect(result.content).toContain(`Source 1: ${prefix}projects/autoresearch.MDX`)
     expect(result.content).toContain('retrieval and ranking')
+    expect(result.content).not.toContain('Uploaded:')
+    expect(result.content).not.toContain('Size:')
   })
 
   it('returns no_supported_files when listed blobs have unsupported extensions', async () => {
@@ -258,5 +275,161 @@ describe.each(cases)('$label context search', ({ fn, prefix }) => {
       available: false,
       source: 'no_matches',
     })
+  })
+
+  it('caches listings and blob contents within the TTL and refreshes after expiration', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))
+
+    listBlobMock
+      .mockResolvedValueOnce({
+        blobs: [createListBlob(`${prefix}cache-doc.md`, undefined, { etag: 'etag-1' })],
+        hasMore: false,
+      })
+      .mockResolvedValueOnce({
+        blobs: [createListBlob(`${prefix}cache-doc.md`, undefined, { etag: 'etag-2' })],
+        hasMore: false,
+      })
+    getBlobMock
+      .mockResolvedValueOnce(createBlobResponse('First cached scheduler architecture note.'))
+      .mockResolvedValueOnce(createBlobResponse('Updated scheduler architecture note.'))
+
+    const first = await fn('scheduler')
+    const second = await fn('architecture')
+
+    expect(first.available).toBe(true)
+    expect(second.available).toBe(true)
+    expect(listBlobMock).toHaveBeenCalledTimes(1)
+    expect(getBlobMock).toHaveBeenCalledTimes(1)
+
+    vi.advanceTimersByTime(AMA_CONTEXT_CACHE_TTL_MS + 1)
+
+    const third = await fn('scheduler')
+    expect(third.available).toBe(true)
+    expect(third.content).toContain('Updated scheduler architecture note.')
+    expect(listBlobMock).toHaveBeenCalledTimes(2)
+    expect(getBlobMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('skips blobs exceeding MAX_AMA_CONTEXT_BLOB_BYTES before downloading and logs a sanitized warning', async () => {
+    listBlobMock.mockResolvedValueOnce({
+      blobs: [
+        createListBlob(`${prefix}secret-huge-doc.md`, undefined, {
+          size: MAX_AMA_CONTEXT_BLOB_BYTES + 1,
+        }),
+        createListBlob(`${prefix}normal-doc.md`, undefined, { size: 64 }),
+      ],
+      hasMore: false,
+    })
+    getBlobMock.mockResolvedValueOnce(createBlobResponse('Normal scheduler architecture note.'))
+
+    const result = await fn('scheduler')
+
+    expect(result.available).toBe(true)
+    expect(getBlobMock).toHaveBeenCalledTimes(1)
+    expect(getBlobMock).toHaveBeenCalledWith(`${prefix}normal-doc.md`, {
+      access: 'private',
+      useCache: false,
+    })
+    expect(consoleWarnMock).toHaveBeenCalledWith(
+      expect.stringContaining('"event":"ama_context_blob_skipped_too_large"'),
+    )
+    expect(JSON.stringify(consoleWarnMock.mock.calls)).not.toContain('secret-huge-doc.md')
+  })
+
+  it('skips streamed blobs whose decoded payload exceeds MAX_AMA_CONTEXT_BLOB_BYTES', async () => {
+    listBlobMock.mockResolvedValueOnce({
+      blobs: [createListBlob(`${prefix}stream-huge.md`, undefined, { size: 64 })],
+      hasMore: false,
+    })
+    getBlobMock.mockResolvedValueOnce(
+      createBlobResponse('a'.repeat(MAX_AMA_CONTEXT_BLOB_BYTES + 10)),
+    )
+
+    const result = await fn('aaaa')
+
+    expect(result).toMatchObject({
+      available: false,
+      source: 'empty_files',
+    })
+    expect(consoleWarnMock).toHaveBeenCalledWith(
+      expect.stringContaining('"event":"ama_context_blob_skipped_too_large"'),
+    )
+    expect(JSON.stringify(consoleWarnMock.mock.calls)).not.toContain('stream-huge.md')
+  })
+
+  it('emits a sanitized warning when MAX_FILES_TO_READ truncates the listing', async () => {
+    listBlobMock.mockResolvedValueOnce({
+      blobs: Array.from({ length: 26 }, (_, index) =>
+        createListBlob(`${prefix}private-doc-${index}.md`),
+      ),
+      hasMore: false,
+    })
+    getBlobMock.mockImplementation(async () => createBlobResponse('scheduler details'))
+
+    const result = await fn('scheduler')
+
+    expect(result.available).toBe(true)
+    expect(getBlobMock).toHaveBeenCalledTimes(25)
+    expect(consoleWarnMock).toHaveBeenCalledWith(
+      JSON.stringify({
+        event: 'ama_context_list_truncated',
+        prefix,
+        maxFiles: 25,
+      }),
+    )
+    expect(JSON.stringify(consoleWarnMock.mock.calls)).not.toContain('private-doc-')
+  })
+
+  it('does not let zero-hit chunks score from pathname matches alone', async () => {
+    listBlobMock.mockResolvedValueOnce({
+      blobs: [createListBlob(`${prefix}scheduler.md`), createListBlob(`${prefix}other.md`)],
+      hasMore: false,
+    })
+    const filler = 'x'.repeat(1700)
+    getBlobMock.mockImplementation(async (pathname) => {
+      if (pathname === `${prefix}scheduler.md`) {
+        return createBlobResponse(
+          `Unrelated intro paragraph.\n\n${filler}\n\nActual scheduler architecture details.`,
+        )
+      }
+      return createBlobResponse('Another scheduler note in a differently named file.')
+    })
+
+    const result = await fn('scheduler')
+
+    expect(result.available).toBe(true)
+    expect(result.matches).toHaveLength(2)
+    expect(result.matches[0]?.pathname).toBe(`${prefix}scheduler.md`)
+    expect(result.matches[0]?.excerpt).toContain('Actual scheduler architecture details.')
+    expect(result.matches[1]?.pathname).toBe(`${prefix}other.md`)
+    expect(result.content).not.toContain('Unrelated intro paragraph.')
+  })
+
+  it('logs sanitized structured JSON errors without private pathnames or raw messages', async () => {
+    listBlobMock.mockResolvedValueOnce({
+      blobs: [createListBlob(`${prefix}confidential-customer.md`)],
+      hasMore: false,
+    })
+    getBlobMock.mockRejectedValueOnce(
+      Object.assign(new Error('secret token leaked in upstream message'), { code: 'ECONNRESET' }),
+    )
+
+    const result = await fn('customer')
+
+    expect(result).toMatchObject({
+      available: false,
+      source: 'blob_fetch_failed',
+    })
+    expect(consoleErrorMock).toHaveBeenCalledWith(
+      JSON.stringify({
+        event: 'ama_context_blob_fetch_failed',
+        prefix,
+        errorName: 'Error',
+        errorCode: 'ECONNRESET',
+      }),
+    )
+    expect(JSON.stringify(consoleErrorMock.mock.calls)).not.toContain('confidential-customer.md')
+    expect(JSON.stringify(consoleErrorMock.mock.calls)).not.toContain('secret token leaked')
   })
 })

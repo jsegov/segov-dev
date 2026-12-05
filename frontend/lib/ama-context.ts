@@ -6,6 +6,8 @@ const MAX_MATCHES = 5
 const MAX_CHUNK_LENGTH = 1600
 const MAX_EXCERPT_LENGTH = 1200
 const MAX_TOTAL_CONTENT_LENGTH = 6000
+export const MAX_AMA_CONTEXT_BLOB_BYTES = 512 * 1024
+export const AMA_CONTEXT_CACHE_TTL_MS = 60_000
 
 const STOP_WORDS = new Set([
   'about',
@@ -89,10 +91,99 @@ interface ContextBlobMetadata {
   pathname: string
   uploadedAt: Date
   size: number
+  etag?: string
 }
 
 interface ReadableContextBlob extends ContextBlobMetadata {
   content: string
+}
+
+interface CacheEntry<T> {
+  value: T
+  expiresAt: number
+}
+
+const listCache = new Map<string, CacheEntry<ContextBlobMetadata[]>>()
+const blobCache = new Map<string, CacheEntry<ReadableContextBlob | null>>()
+
+export function clearAmaContextCache(): void {
+  listCache.clear()
+  blobCache.clear()
+}
+
+function getCachedValue<T>(cache: Map<string, CacheEntry<T>>, key: string): T | undefined {
+  const entry = cache.get(key)
+  if (!entry) {
+    return undefined
+  }
+
+  if (entry.expiresAt <= Date.now()) {
+    cache.delete(key)
+    return undefined
+  }
+
+  return entry.value
+}
+
+function setCachedValue<T>(cache: Map<string, CacheEntry<T>>, key: string, value: T): void {
+  cache.set(key, {
+    value,
+    expiresAt: Date.now() + AMA_CONTEXT_CACHE_TTL_MS,
+  })
+}
+
+function getBlobCacheKey(blob: ContextBlobMetadata): string {
+  const version = blob.etag ?? `${blob.uploadedAt.toISOString()}:${blob.size}`
+  return `${blob.pathname}:${version}`
+}
+
+function getSanitizedErrorInfo(error: unknown): { errorName: string; errorCode: string | null } {
+  const errorName = error instanceof Error && error.name ? error.name : 'UnknownError'
+  const rawCode =
+    error !== null && typeof error === 'object' && 'code' in error
+      ? (error as { code?: unknown }).code
+      : undefined
+  const errorCode = typeof rawCode === 'string' && rawCode ? rawCode : null
+  return { errorName, errorCode }
+}
+
+async function readStreamWithinLimit(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number,
+): Promise<{ text: string; byteLength: number } | { exceeded: true; byteLength: number }> {
+  const reader = stream.getReader()
+  const decoder = new TextDecoder()
+  let totalBytes = 0
+  let text = ''
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) {
+        break
+      }
+
+      const chunkBytes =
+        typeof value === 'string' ? Buffer.byteLength(value, 'utf8') : value.byteLength
+      totalBytes += chunkBytes
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        return { exceeded: true, byteLength: totalBytes }
+      }
+
+      text += typeof value === 'string' ? value : decoder.decode(value, { stream: true })
+    }
+
+    text += decoder.decode()
+    const decodedBytes = Buffer.byteLength(text, 'utf8')
+    if (decodedBytes > maxBytes) {
+      return { exceeded: true, byteLength: decodedBytes }
+    }
+
+    return { text, byteLength: Math.max(totalBytes, decodedBytes) }
+  } finally {
+    reader.releaseLock()
+  }
 }
 
 interface ScoredContextChunk {
@@ -134,56 +225,146 @@ function isSupportedContextBlob(pathname: string, prefix: string): boolean {
 }
 
 async function listContextBlobs(prefix: string): Promise<ContextBlobMetadata[] | null> {
+  const cached = getCachedValue(listCache, prefix)
+  if (cached !== undefined) {
+    return cached
+  }
+
   try {
     const blobs: ContextBlobMetadata[] = []
     let cursor: string | undefined
+    let truncated = false
 
     do {
       const result = await list({ prefix, cursor })
 
       for (const blob of result.blobs) {
         if (isSupportedContextBlob(blob.pathname, prefix)) {
+          if (blobs.length >= MAX_FILES_TO_READ) {
+            truncated = true
+            break
+          }
+
           blobs.push({
             pathname: blob.pathname,
             uploadedAt: blob.uploadedAt,
             size: blob.size,
+            etag: blob.etag,
           })
-          if (blobs.length >= MAX_FILES_TO_READ) {
-            break
-          }
         }
       }
 
-      if (blobs.length >= MAX_FILES_TO_READ || !result.hasMore) {
+      if (truncated) {
+        break
+      }
+
+      if (blobs.length >= MAX_FILES_TO_READ) {
+        if (result.hasMore) {
+          truncated = true
+        }
+        break
+      }
+
+      if (!result.hasMore) {
         break
       }
 
       cursor = result.cursor
     } while (cursor)
 
-    return blobs.slice(0, MAX_FILES_TO_READ)
+    if (truncated) {
+      console.warn(
+        JSON.stringify({
+          event: 'ama_context_list_truncated',
+          prefix,
+          maxFiles: MAX_FILES_TO_READ,
+        }),
+      )
+    }
+
+    const cappedBlobs = blobs.slice(0, MAX_FILES_TO_READ)
+    setCachedValue(listCache, prefix, cappedBlobs)
+    return cappedBlobs
   } catch (error) {
-    console.error('Error listing AMA context blobs', error)
+    console.error(
+      JSON.stringify({
+        event: 'ama_context_list_failed',
+        prefix,
+        ...getSanitizedErrorInfo(error),
+      }),
+    )
     return null
   }
 }
 
-async function readContextBlob(blob: ContextBlobMetadata): Promise<ReadableContextBlob | null> {
+async function readContextBlob(
+  blob: ContextBlobMetadata,
+  prefix: string,
+): Promise<ReadableContextBlob | null> {
+  const cacheKey = getBlobCacheKey(blob)
+  const cached = getCachedValue(blobCache, cacheKey)
+  if (cached !== undefined) {
+    return cached
+  }
+
+  if (blob.size > MAX_AMA_CONTEXT_BLOB_BYTES) {
+    console.warn(
+      JSON.stringify({
+        event: 'ama_context_blob_skipped_too_large',
+        prefix,
+        sizeBytes: blob.size,
+        maxBytes: MAX_AMA_CONTEXT_BLOB_BYTES,
+      }),
+    )
+    setCachedValue(blobCache, cacheKey, null)
+    return null
+  }
+
   const blobResult = await getBlob(blob.pathname, { access: 'private', useCache: false })
   if (!blobResult || blobResult.statusCode === 304 || !blobResult.stream) {
     return null
   }
 
-  const text = await new Response(blobResult.stream).text()
-  const content = text.trim()
+  const reportedSize = blobResult.blob?.size
+  if (typeof reportedSize === 'number' && reportedSize > MAX_AMA_CONTEXT_BLOB_BYTES) {
+    await blobResult.stream.cancel().catch(() => undefined)
+    console.warn(
+      JSON.stringify({
+        event: 'ama_context_blob_skipped_too_large',
+        prefix,
+        sizeBytes: reportedSize,
+        maxBytes: MAX_AMA_CONTEXT_BLOB_BYTES,
+      }),
+    )
+    setCachedValue(blobCache, cacheKey, null)
+    return null
+  }
+
+  const readResult = await readStreamWithinLimit(blobResult.stream, MAX_AMA_CONTEXT_BLOB_BYTES)
+  if ('exceeded' in readResult) {
+    console.warn(
+      JSON.stringify({
+        event: 'ama_context_blob_skipped_too_large',
+        prefix,
+        sizeBytes: readResult.byteLength,
+        maxBytes: MAX_AMA_CONTEXT_BLOB_BYTES,
+      }),
+    )
+    setCachedValue(blobCache, cacheKey, null)
+    return null
+  }
+
+  const content = readResult.text.trim()
   if (!content) {
     return null
   }
 
-  return {
+  const readableBlob: ReadableContextBlob = {
     ...blob,
     content,
   }
+  setCachedValue(blobCache, cacheKey, readableBlob)
+  return readableBlob
 }
 
 function getSearchTerms(query: string): string[] {
@@ -217,12 +398,19 @@ function getChunkScore(chunk: string, pathname: string, terms: string[]): number
 
   const normalizedChunk = chunk.toLowerCase()
   const normalizedPathname = pathname.toLowerCase()
+  let chunkMatches = 0
+  let pathMatches = 0
 
-  return terms.reduce((score, term) => {
-    const chunkMatches = countOccurrences(normalizedChunk, term)
-    const pathMatches = countOccurrences(normalizedPathname, term)
-    return score + chunkMatches + pathMatches * 2
-  }, 0)
+  for (const term of terms) {
+    chunkMatches += countOccurrences(normalizedChunk, term)
+    pathMatches += countOccurrences(normalizedPathname, term)
+  }
+
+  if (chunkMatches === 0) {
+    return 0
+  }
+
+  return chunkMatches + pathMatches * 2
 }
 
 function splitLongText(text: string): string[] {
@@ -322,12 +510,7 @@ function scoreContextBlobs(blobs: ReadableContextBlob[], terms: string[]): AmaCo
 function buildContent(matches: AmaContextMatch[]): string {
   let content = matches
     .map((match, index) => {
-      return [
-        `Source ${index + 1}: ${match.pathname}`,
-        `Uploaded: ${match.uploadedAt}`,
-        `Size: ${match.size} bytes`,
-        match.excerpt,
-      ].join('\n')
+      return [`Source ${index + 1}: ${match.pathname}`, match.excerpt].join('\n')
     })
     .join('\n\n')
 
@@ -366,10 +549,16 @@ async function searchContextFromBlob(
     await Promise.all(
       blobs.map(async (blob) => {
         try {
-          return await readContextBlob(blob)
+          return await readContextBlob(blob, prefix)
         } catch (error) {
           fetchFailures += 1
-          console.error(`Error fetching AMA context blob "${blob.pathname}"`, error)
+          console.error(
+            JSON.stringify({
+              event: 'ama_context_blob_fetch_failed',
+              prefix,
+              ...getSanitizedErrorInfo(error),
+            }),
+          )
           return null
         }
       }),

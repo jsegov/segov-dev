@@ -1,4 +1,4 @@
-import { neon } from '@neondatabase/serverless'
+import { neon, type NeonQueryFunction } from '@neondatabase/serverless'
 import { randomUUID } from 'node:crypto'
 import type { LanguageModelUsage, ModelMessage, ProviderMetadata } from 'ai'
 import {
@@ -184,7 +184,10 @@ export function createAmaTraceCollector(
         systemPromptVersion,
         promptManifest,
         model: options.model,
-        responseModel: event.response.modelId,
+        responseModel:
+          typeof event.response?.modelId === 'string' && event.response.modelId.trim()
+            ? event.response.modelId
+            : options.model,
         provider: getGatewayProvider(event.providerMetadata),
         inputMessages: capturedInputMessages,
         responseMessages: event.response.messages,
@@ -192,7 +195,16 @@ export function createAmaTraceCollector(
         finishReason: event.finishReason,
       })
       settle(trace)
-    } catch {
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          event: 'ama_trace_collect_failed',
+          traceId,
+          errorName: getErrorName(error),
+          errorCode: getErrorCode(error),
+          environment: options.deploymentEnvironment,
+        }),
+      )
       settle(null)
     }
   }
@@ -206,8 +218,25 @@ export function createAmaTraceCollector(
   }
 }
 
+const neonClients = new Map<string, NeonQueryFunction<false, false>>()
+
+function getNeonClient(databaseUrl: string): NeonQueryFunction<false, false> {
+  const existing = neonClients.get(databaseUrl)
+  if (existing) {
+    return existing
+  }
+
+  const client = neon(databaseUrl)
+  neonClients.set(databaseUrl, client)
+  return client
+}
+
+export function clearAmaTraceClients(): void {
+  neonClients.clear()
+}
+
 function createNeonWriter(databaseUrl: string): AmaTraceWriter {
-  const sql = neon(databaseUrl)
+  const sql = getNeonClient(databaseUrl)
 
   return async (trace, signal) => {
     await sql.transaction(

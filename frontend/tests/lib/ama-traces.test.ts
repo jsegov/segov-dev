@@ -20,6 +20,7 @@ vi.mock('@neondatabase/serverless', () => ({
 }))
 
 import {
+  clearAmaTraceClients,
   createAmaTraceCollector,
   isRetryableAmaTraceError,
   persistAmaTrace,
@@ -228,11 +229,74 @@ describe('AMA trace collection', () => {
 
     await expect(collector.payload).resolves.toBeNull()
   })
+
+  it('falls back responseModel to options.model when upstream modelId is missing or blank', async () => {
+    const collector = createAmaTraceCollector({
+      conversationId: 'conversation-1',
+      requestTrigger: 'submit-message',
+      deploymentEnvironment: 'production',
+      model: 'tinker://checkpoint/final',
+    })
+    collector.prepareCall({
+      prompt: inputMessages,
+    } as Parameters<typeof collector.prepareCall>[0])
+
+    collector.onFinish({
+      ...createFinishEvent(),
+      response: {
+        ...createFinishEvent().response,
+        modelId: '   ',
+      },
+    } as Parameters<typeof collector.onFinish>[0])
+
+    await expect(collector.payload).resolves.toMatchObject({
+      model: 'tinker://checkpoint/final',
+      responseModel: 'tinker://checkpoint/final',
+    })
+  })
+
+  it('logs a sanitized structured error and settles null when trace serialization fails in onFinish', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const collector = createAmaTraceCollector({
+      traceId: '019fb5bf-c1a4-78e4-8ff0-4d0a6aa3e27b',
+      conversationId: 'conversation-1',
+      requestTrigger: 'submit-message',
+      deploymentEnvironment: 'production',
+      model: 'openai/gpt-5.6-sol',
+    })
+    collector.prepareCall({
+      prompt: inputMessages,
+    } as Parameters<typeof collector.prepareCall>[0])
+
+    const circular: Record<string, unknown> = { secret: 'private user payload' }
+    circular.self = circular
+    collector.onFinish({
+      ...createFinishEvent('openai'),
+      response: {
+        ...createFinishEvent('openai').response,
+        messages: [circular],
+      },
+    } as unknown as Parameters<typeof collector.onFinish>[0])
+
+    await expect(collector.payload).resolves.toBeNull()
+    expect(errorSpy).toHaveBeenCalledWith(
+      JSON.stringify({
+        event: 'ama_trace_collect_failed',
+        traceId: '019fb5bf-c1a4-78e4-8ff0-4d0a6aa3e27b',
+        errorName: 'TypeError',
+        errorCode: null,
+        environment: 'production',
+      }),
+    )
+    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain('private user payload')
+    errorSpy.mockRestore()
+  })
 })
 
 describe('AMA trace persistence', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    clearAmaTraceClients()
     transactionMock.mockResolvedValue([[], []])
     neonMock.mockReturnValue(sqlTagMock)
   })
@@ -263,8 +327,15 @@ describe('AMA trace persistence', () => {
     await persistAmaTrace(trace, {
       databaseUrl: 'postgresql://example.test/neondb',
     })
+    expect(neonMock).toHaveBeenCalledTimes(1)
     expect(transactionMock).toHaveBeenCalledTimes(2)
     expect(transactionMock.mock.calls[1]?.[0]?.[1]?.values[0]).toBe(trace.id)
+
+    await persistAmaTrace(trace, {
+      databaseUrl: 'postgresql://other.test/neondb',
+    })
+    expect(neonMock).toHaveBeenCalledTimes(2)
+    expect(neonMock).toHaveBeenNthCalledWith(2, 'postgresql://other.test/neondb')
   })
 
   it('retries transient writes independently with exponential jittered backoff', async () => {

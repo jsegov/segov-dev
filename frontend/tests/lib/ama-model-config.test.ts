@@ -1,7 +1,10 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  AmaModelConfigurationError,
+  createAmaInferenceModelConfig,
   DEFAULT_AMA_CHAT_MODEL,
   getAmaModelConfig,
+  parseAmaInferenceBaseUrl,
   parseAmaInferenceHeaders,
   parseAmaReasoningEffort,
   resolveAmaLanguageModel,
@@ -12,6 +15,7 @@ describe('getAmaModelConfig', () => {
     delete process.env.AMA_CHAT_MODEL
     delete process.env.AMA_CHAT_PROVIDERS
     delete process.env.AMA_INFERENCE_BASE_URL
+    delete process.env.AMA_INFERENCE_API_KEY
     delete process.env.AMA_INFERENCE_REASONING_EFFORT
     delete process.env.AMA_DEPLOYMENT_MODEL
   })
@@ -125,6 +129,34 @@ describe('getAmaModelConfig', () => {
 
     expect(getAmaModelConfig().model).toBe('plain-checkpoint-name')
   })
+
+  it.each([
+    'not-a-url',
+    'ftp://inference.example.com/v1',
+    'file:///tmp/model',
+    'javascript:alert(1)',
+  ])('throws AmaModelConfigurationError for invalid AMA_INFERENCE_BASE_URL: %s', (invalidUrl) => {
+    process.env.AMA_INFERENCE_BASE_URL = invalidUrl
+    process.env.AMA_DEPLOYMENT_MODEL = 'ama'
+
+    expect(() => getAmaModelConfig()).toThrow(AmaModelConfigurationError)
+  })
+
+  it('accepts trimmed http and https AMA_INFERENCE_BASE_URL values', () => {
+    expect(parseAmaInferenceBaseUrl('  http://localhost:8000/v1  ', 'VAR')).toBe(
+      'http://localhost:8000/v1',
+    )
+    expect(parseAmaInferenceBaseUrl('https://inference.example.com/v1', 'VAR')).toBe(
+      'https://inference.example.com/v1',
+    )
+    expect(parseAmaInferenceBaseUrl('   ', 'VAR')).toBeUndefined()
+    expect(() =>
+      createAmaInferenceModelConfig({
+        model: 'ama',
+        baseURL: 'ftp://invalid.example.com/v1',
+      }),
+    ).toThrow(AmaModelConfigurationError)
+  })
 })
 
 describe('parseAmaReasoningEffort', () => {
@@ -187,7 +219,12 @@ describe('parseAmaInferenceHeaders', () => {
 
 describe('resolveAmaLanguageModel', () => {
   beforeEach(() => {
+    delete process.env.AMA_INFERENCE_API_KEY
     delete process.env.AMA_INFERENCE_HEADERS
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
   })
 
   it('returns the model id string for gateway configs', () => {
@@ -227,5 +264,47 @@ describe('resolveAmaLanguageModel', () => {
         inference: { baseURL: 'https://example.modal.run/v1' },
       }),
     ).toThrow(/AMA_INFERENCE_HEADERS must be a JSON object/)
+  })
+
+  it('trims AMA_INFERENCE_API_KEY and omits Authorization when whitespace-only', async () => {
+    const capturedHeaders: Array<HeadersInit | undefined> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url, init?: RequestInit) => {
+        capturedHeaders.push(init?.headers)
+        return Response.json({
+          choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+        })
+      }),
+    )
+
+    process.env.AMA_INFERENCE_API_KEY = '   trimmed-secret   '
+    const withKeyModel = resolveAmaLanguageModel({
+      model: 'ama',
+      inference: { baseURL: 'https://example.modal.run/v1' },
+    })
+    if (typeof withKeyModel === 'string' || withKeyModel.specificationVersion !== 'v3') {
+      throw new Error('Expected v3 inference model')
+    }
+    await withKeyModel.doGenerate({
+      prompt: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    })
+
+    process.env.AMA_INFERENCE_API_KEY = '    '
+    const blankKeyModel = resolveAmaLanguageModel({
+      model: 'ama',
+      inference: { baseURL: 'https://example.modal.run/v1' },
+    })
+    if (typeof blankKeyModel === 'string' || blankKeyModel.specificationVersion !== 'v3') {
+      throw new Error('Expected v3 inference model')
+    }
+    await blankKeyModel.doGenerate({
+      prompt: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    })
+
+    const firstHeaders = new Headers(capturedHeaders[0])
+    const secondHeaders = new Headers(capturedHeaders[1])
+    expect(firstHeaders.get('authorization')).toBe('Bearer trimmed-secret')
+    expect(secondHeaders.get('authorization')).toBeNull()
   })
 })
