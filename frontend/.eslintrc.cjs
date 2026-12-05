@@ -1,4 +1,5 @@
 module.exports = {
+  root: true,
   extends: ['next/core-web-vitals', 'next/typescript', 'prettier'],
   ignorePatterns: ['.next/**', 'next-env.d.ts', 'test-results/**'],
   rules: {

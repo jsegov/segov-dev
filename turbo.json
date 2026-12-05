@@ -4,7 +4,7 @@
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
-      "outputs": [".next/**", "dist/**", "build/**"],
+      "outputs": [".next/**", "!.next/cache/**", "dist/**", "build/**"],
       "env": [
         "AI_GATEWAY_API_KEY",
         "AMA_CHAT_MODEL",
@@ -34,6 +34,10 @@
       "dependsOn": ["^build"],
       "outputs": []
     },
+    "test:watch": {
+      "cache": false,
+      "persistent": true
+    },
     "typecheck": {
       "outputs": []
     },
@@ -41,6 +45,7 @@
       "outputs": ["coverage/**"]
     },
     "format": {
+      "cache": false,
       "outputs": []
     },
     "format:check": {

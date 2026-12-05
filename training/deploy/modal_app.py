@@ -33,9 +33,10 @@ Consequences baked in below:
 
 Modal deployment script, run with the SDK pinned by this repo's uv lockfile:
 
-    # stage the ~9.3GB merged model (from export_adapter merged=true) into a Volume
+    # stage the ~9.3GB merged model (from export_adapter merged=true) and parity template into a Volume
     uv run modal volume create ama-merged
     uv run modal volume put ama-merged ./data/adapters/qwen3.5-4b-merged /qwen
+    uv run modal volume put ama-merged deploy/chat_template_parity.jinja /chat_template_parity.jinja
 
     # deploy (`deploy`, not `run` — snapshots/stable URL need deploy)
     uv run modal deploy deploy/modal_app.py
