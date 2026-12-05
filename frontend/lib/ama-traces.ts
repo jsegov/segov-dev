@@ -64,6 +64,25 @@ interface TraceWriteFailureLog {
   environment: string
 }
 
+interface TraceWriteSuccessLog {
+  event: 'ama_trace_write_succeeded'
+  traceId: string
+  attempt: number
+  durationMs: number
+  provider: string | null
+  deploymentEnvironment: string
+  finishReason: string
+}
+
+type TraceSkipReason = 'disabled' | 'missing_database_url'
+
+interface TraceWriteSkippedLog {
+  event: 'ama_trace_skipped'
+  traceId: string
+  reason: TraceSkipReason
+  deploymentEnvironment: string
+}
+
 type AmaTraceWriter = (trace: AmaTracePayload, signal: AbortSignal) => Promise<void>
 
 export interface PersistAmaTraceOptions {
@@ -72,7 +91,10 @@ export interface PersistAmaTraceOptions {
   writer?: AmaTraceWriter
   sleep?: (milliseconds: number) => Promise<void>
   random?: () => number
+  now?: () => number
   logFailure?: (event: TraceWriteFailureLog) => void
+  logSuccess?: (event: TraceWriteSuccessLog) => void
+  logSkipped?: (event: TraceWriteSkippedLog) => void
   maxAttempts?: number
   timeoutMs?: number
 }
@@ -535,6 +557,19 @@ function defaultLogFailure(event: TraceWriteFailureLog) {
   console.error(JSON.stringify(event))
 }
 
+function defaultLogSuccess(event: TraceWriteSuccessLog) {
+  console.info(JSON.stringify(event))
+}
+
+function defaultLogSkipped(event: TraceWriteSkippedLog) {
+  if (event.reason === 'missing_database_url') {
+    console.warn(JSON.stringify(event))
+    return
+  }
+
+  console.info(JSON.stringify(event))
+}
+
 function getRetryDelay(attempt: number, random: () => number): number {
   const exponentialDelay = 250 * 2 ** (attempt - 1)
   return exponentialDelay + Math.floor(random() * exponentialDelay)
@@ -544,15 +579,29 @@ export async function persistAmaTrace(
   trace: AmaTracePayload,
   options: PersistAmaTraceOptions = {},
 ): Promise<void> {
+  const logFailure = options.logFailure ?? defaultLogFailure
+  const logSuccess = options.logSuccess ?? defaultLogSuccess
+  const logSkipped = options.logSkipped ?? defaultLogSkipped
   const enabled = options.enabled ?? process.env.AMA_TRACE_LOGGING_ENABLED !== '0'
   if (!enabled) {
+    logSkipped({
+      event: 'ama_trace_skipped',
+      traceId: trace.id,
+      reason: 'disabled',
+      deploymentEnvironment: trace.deploymentEnvironment,
+    })
     return
   }
 
   const databaseUrl = options.databaseUrl ?? process.env.DATABASE_URL
-  const logFailure = options.logFailure ?? defaultLogFailure
   if (!options.writer && !databaseUrl) {
     const error = new AmaTraceConfigurationError()
+    logSkipped({
+      event: 'ama_trace_skipped',
+      traceId: trace.id,
+      reason: 'missing_database_url',
+      deploymentEnvironment: trace.deploymentEnvironment,
+    })
     logFailure({
       event: 'ama_trace_write_failed',
       traceId: trace.id,
@@ -569,8 +618,10 @@ export async function persistAmaTrace(
     options.sleep ??
     ((milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)))
   const random = options.random ?? Math.random
+  const now = options.now ?? Date.now
   const maxAttempts = options.maxAttempts ?? 3
   const timeoutMs = options.timeoutMs ?? DEFAULT_AMA_TRACE_TIMEOUT_MS
+  const startedAt = now()
   let attemptCount = 0
   let lastError: unknown
 
@@ -579,6 +630,15 @@ export async function persistAmaTrace(
 
     try {
       await runWithTimeout(writer, trace, timeoutMs)
+      logSuccess({
+        event: 'ama_trace_write_succeeded',
+        traceId: trace.id,
+        attempt: attemptCount,
+        durationMs: Math.max(0, Math.round(now() - startedAt)),
+        provider: trace.provider,
+        deploymentEnvironment: trace.deploymentEnvironment,
+        finishReason: trace.finishReason,
+      })
       return
     } catch (error) {
       lastError = error

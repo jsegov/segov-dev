@@ -1,6 +1,7 @@
 import { cache } from 'react'
 import matter from 'gray-matter'
-import { get as getBlob, list } from '@vercel/blob'
+import { BlobNotFoundError, get as getBlob, list } from '@vercel/blob'
+import { readStreamWithinLimit } from '@/lib/blob-utils'
 
 const DEFAULT_COVER_IMAGE = '/placeholder.svg?height=600&width=800'
 const VALID_BLOG_SLUG_PATTERN = /^[a-zA-Z0-9_-]+$/
@@ -118,46 +119,10 @@ function parseBlogPost(pathname: string, fileContents: string): BlogPost | null 
 }
 
 function isBlobNotFoundError(error: unknown): boolean {
-  return error instanceof Error && error.name === 'BlobNotFoundError'
-}
-
-async function readStreamWithinLimit(
-  stream: ReadableStream<Uint8Array>,
-  maxBytes: number,
-): Promise<{ text: string; byteLength: number } | { exceeded: true; byteLength: number }> {
-  const reader = stream.getReader()
-  const decoder = new TextDecoder()
-  let totalBytes = 0
-  let text = ''
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) {
-        break
-      }
-
-      const chunkBytes =
-        typeof value === 'string' ? Buffer.byteLength(value, 'utf8') : value.byteLength
-      totalBytes += chunkBytes
-      if (totalBytes > maxBytes) {
-        await reader.cancel().catch(() => undefined)
-        return { exceeded: true, byteLength: totalBytes }
-      }
-
-      text += typeof value === 'string' ? value : decoder.decode(value, { stream: true })
-    }
-
-    text += decoder.decode()
-    const decodedBytes = Buffer.byteLength(text, 'utf8')
-    if (decodedBytes > maxBytes) {
-      return { exceeded: true, byteLength: decodedBytes }
-    }
-
-    return { text, byteLength: Math.max(totalBytes, decodedBytes) }
-  } finally {
-    reader.releaseLock()
-  }
+  return (
+    error instanceof BlobNotFoundError ||
+    (error instanceof Error && error.name === 'BlobNotFoundError')
+  )
 }
 
 async function readPrivateBlobText(pathname: string): Promise<string | null> {
@@ -171,7 +136,7 @@ async function readPrivateBlobText(pathname: string): Promise<string | null> {
     throw error
   }
 
-  if (!blobResult || blobResult.statusCode === 304 || !blobResult.stream) {
+  if (!blobResult?.stream) {
     return null
   }
 

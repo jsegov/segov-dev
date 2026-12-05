@@ -1,5 +1,6 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { get as getBlob, list } from '@vercel/blob'
+import { BlobNotFoundError, get as getBlob, list } from '@vercel/blob'
+import type * as VercelBlobModule from '@vercel/blob'
 import {
   getAllBlogSlugs,
   getBlogPostBySlug,
@@ -8,10 +9,14 @@ import {
   resetBlogPrefixWarningForTests,
 } from '@/lib/blog-content'
 
-vi.mock('@vercel/blob', () => ({
-  get: vi.fn(),
-  list: vi.fn(),
-}))
+vi.mock('@vercel/blob', async (importOriginal) => {
+  const actual = await importOriginal<typeof VercelBlobModule>()
+  return {
+    ...actual,
+    get: vi.fn(),
+    list: vi.fn(),
+  }
+})
 
 const getBlobMock = vi.mocked(getBlob)
 const listBlobMock = vi.mocked(list)
@@ -313,5 +318,10 @@ Malformed body`).body,
     notFoundError.name = 'BlobNotFoundError'
     getBlobMock.mockRejectedValueOnce(notFoundError)
     await expect(getBlogPostBySlug('not-found-error-slug')).resolves.toBeNull()
+
+    const realBlobNotFoundError = new BlobNotFoundError()
+    expect(realBlobNotFoundError.name).toBe('Error')
+    getBlobMock.mockRejectedValueOnce(realBlobNotFoundError)
+    await expect(getBlogPostBySlug('real-not-found-error-slug')).resolves.toBeNull()
   })
 })

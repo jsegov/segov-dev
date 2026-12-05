@@ -1,4 +1,9 @@
 import { get as getBlob, list } from '@vercel/blob'
+import {
+  createBlobTimeoutSignal,
+  getSanitizedErrorInfo,
+  readStreamWithinLimit,
+} from '@/lib/blob-utils'
 
 const SUPPORTED_CONTEXT_EXTENSIONS = ['.md', '.mdx', '.txt']
 const MAX_FILES_TO_READ = 25
@@ -8,6 +13,8 @@ const MAX_EXCERPT_LENGTH = 1200
 const MAX_TOTAL_CONTENT_LENGTH = 6000
 export const MAX_AMA_CONTEXT_BLOB_BYTES = 512 * 1024
 export const AMA_CONTEXT_CACHE_TTL_MS = 60_000
+export const AMA_CONTEXT_BLOB_CACHE_TTL_MS = 30 * 60_000
+export const AMA_CONTEXT_BLOB_CACHE_MAX_ENTRIES = 64
 
 const STOP_WORDS = new Set([
   'about',
@@ -105,13 +112,21 @@ interface CacheEntry<T> {
 
 const listCache = new Map<string, CacheEntry<ContextBlobMetadata[]>>()
 const blobCache = new Map<string, CacheEntry<ReadableContextBlob | null>>()
+const inFlightLists = new Map<string, Promise<ContextBlobMetadata[] | null>>()
+const inFlightBlobs = new Map<string, Promise<ReadableContextBlob | null>>()
 
 export function clearAmaContextCache(): void {
   listCache.clear()
   blobCache.clear()
+  inFlightLists.clear()
+  inFlightBlobs.clear()
 }
 
-function getCachedValue<T>(cache: Map<string, CacheEntry<T>>, key: string): T | undefined {
+function getCachedValue<T>(
+  cache: Map<string, CacheEntry<T>>,
+  key: string,
+  refreshOrder = false,
+): T | undefined {
   const entry = cache.get(key)
   if (!entry) {
     return undefined
@@ -122,68 +137,44 @@ function getCachedValue<T>(cache: Map<string, CacheEntry<T>>, key: string): T | 
     return undefined
   }
 
+  if (refreshOrder) {
+    cache.delete(key)
+    cache.set(key, entry)
+  }
+
   return entry.value
 }
 
-function setCachedValue<T>(cache: Map<string, CacheEntry<T>>, key: string, value: T): void {
+function setCachedValue<T>(
+  cache: Map<string, CacheEntry<T>>,
+  key: string,
+  value: T,
+  ttlMs: number,
+  maxEntries?: number,
+): void {
+  if (cache.has(key)) {
+    cache.delete(key)
+  }
+
   cache.set(key, {
     value,
-    expiresAt: Date.now() + AMA_CONTEXT_CACHE_TTL_MS,
+    expiresAt: Date.now() + ttlMs,
   })
+
+  if (maxEntries !== undefined) {
+    while (cache.size > maxEntries) {
+      const oldestKey = cache.keys().next().value
+      if (oldestKey === undefined) {
+        break
+      }
+      cache.delete(oldestKey)
+    }
+  }
 }
 
 function getBlobCacheKey(blob: ContextBlobMetadata): string {
   const version = blob.etag ?? `${blob.uploadedAt.toISOString()}:${blob.size}`
   return `${blob.pathname}:${version}`
-}
-
-function getSanitizedErrorInfo(error: unknown): { errorName: string; errorCode: string | null } {
-  const errorName = error instanceof Error && error.name ? error.name : 'UnknownError'
-  const rawCode =
-    error !== null && typeof error === 'object' && 'code' in error
-      ? (error as { code?: unknown }).code
-      : undefined
-  const errorCode = typeof rawCode === 'string' && rawCode ? rawCode : null
-  return { errorName, errorCode }
-}
-
-async function readStreamWithinLimit(
-  stream: ReadableStream<Uint8Array>,
-  maxBytes: number,
-): Promise<{ text: string; byteLength: number } | { exceeded: true; byteLength: number }> {
-  const reader = stream.getReader()
-  const decoder = new TextDecoder()
-  let totalBytes = 0
-  let text = ''
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) {
-        break
-      }
-
-      const chunkBytes =
-        typeof value === 'string' ? Buffer.byteLength(value, 'utf8') : value.byteLength
-      totalBytes += chunkBytes
-      if (totalBytes > maxBytes) {
-        await reader.cancel().catch(() => undefined)
-        return { exceeded: true, byteLength: totalBytes }
-      }
-
-      text += typeof value === 'string' ? value : decoder.decode(value, { stream: true })
-    }
-
-    text += decoder.decode()
-    const decodedBytes = Buffer.byteLength(text, 'utf8')
-    if (decodedBytes > maxBytes) {
-      return { exceeded: true, byteLength: decodedBytes }
-    }
-
-    return { text, byteLength: Math.max(totalBytes, decodedBytes) }
-  } finally {
-    reader.releaseLock()
-  }
 }
 
 interface ScoredContextChunk {
@@ -224,19 +215,18 @@ function isSupportedContextBlob(pathname: string, prefix: string): boolean {
   )
 }
 
-async function listContextBlobs(prefix: string): Promise<ContextBlobMetadata[] | null> {
-  const cached = getCachedValue(listCache, prefix)
-  if (cached !== undefined) {
-    return cached
-  }
-
+async function loadContextBlobList(prefix: string): Promise<ContextBlobMetadata[] | null> {
   try {
     const blobs: ContextBlobMetadata[] = []
     let cursor: string | undefined
     let truncated = false
 
     do {
-      const result = await list({ prefix, cursor })
+      const result = await list({
+        prefix,
+        cursor,
+        abortSignal: createBlobTimeoutSignal(),
+      })
 
       for (const blob of result.blobs) {
         if (isSupportedContextBlob(blob.pathname, prefix)) {
@@ -283,7 +273,7 @@ async function listContextBlobs(prefix: string): Promise<ContextBlobMetadata[] |
     }
 
     const cappedBlobs = blobs.slice(0, MAX_FILES_TO_READ)
-    setCachedValue(listCache, prefix, cappedBlobs)
+    setCachedValue(listCache, prefix, cappedBlobs, AMA_CONTEXT_CACHE_TTL_MS)
     return cappedBlobs
   } catch (error) {
     console.error(
@@ -297,31 +287,39 @@ async function listContextBlobs(prefix: string): Promise<ContextBlobMetadata[] |
   }
 }
 
-async function readContextBlob(
-  blob: ContextBlobMetadata,
-  prefix: string,
-): Promise<ReadableContextBlob | null> {
-  const cacheKey = getBlobCacheKey(blob)
-  const cached = getCachedValue(blobCache, cacheKey)
+async function listContextBlobs(prefix: string): Promise<ContextBlobMetadata[] | null> {
+  const cached = getCachedValue(listCache, prefix)
   if (cached !== undefined) {
     return cached
   }
 
-  if (blob.size > MAX_AMA_CONTEXT_BLOB_BYTES) {
-    console.warn(
-      JSON.stringify({
-        event: 'ama_context_blob_skipped_too_large',
-        prefix,
-        sizeBytes: blob.size,
-        maxBytes: MAX_AMA_CONTEXT_BLOB_BYTES,
-      }),
-    )
-    setCachedValue(blobCache, cacheKey, null)
-    return null
+  const existingRequest = inFlightLists.get(prefix)
+  if (existingRequest) {
+    return existingRequest
   }
 
-  const blobResult = await getBlob(blob.pathname, { access: 'private', useCache: false })
-  if (!blobResult || blobResult.statusCode === 304 || !blobResult.stream) {
+  const request = loadContextBlobList(prefix)
+  inFlightLists.set(prefix, request)
+  try {
+    return await request
+  } finally {
+    if (inFlightLists.get(prefix) === request) {
+      inFlightLists.delete(prefix)
+    }
+  }
+}
+
+async function loadContextBlob(
+  blob: ContextBlobMetadata,
+  prefix: string,
+  cacheKey: string,
+): Promise<ReadableContextBlob | null> {
+  const blobResult = await getBlob(blob.pathname, {
+    access: 'private',
+    useCache: false,
+    abortSignal: createBlobTimeoutSignal(),
+  })
+  if (!blobResult?.stream) {
     return null
   }
 
@@ -336,7 +334,13 @@ async function readContextBlob(
         maxBytes: MAX_AMA_CONTEXT_BLOB_BYTES,
       }),
     )
-    setCachedValue(blobCache, cacheKey, null)
+    setCachedValue(
+      blobCache,
+      cacheKey,
+      null,
+      AMA_CONTEXT_BLOB_CACHE_TTL_MS,
+      AMA_CONTEXT_BLOB_CACHE_MAX_ENTRIES,
+    )
     return null
   }
 
@@ -350,7 +354,13 @@ async function readContextBlob(
         maxBytes: MAX_AMA_CONTEXT_BLOB_BYTES,
       }),
     )
-    setCachedValue(blobCache, cacheKey, null)
+    setCachedValue(
+      blobCache,
+      cacheKey,
+      null,
+      AMA_CONTEXT_BLOB_CACHE_TTL_MS,
+      AMA_CONTEXT_BLOB_CACHE_MAX_ENTRIES,
+    )
     return null
   }
 
@@ -363,8 +373,59 @@ async function readContextBlob(
     ...blob,
     content,
   }
-  setCachedValue(blobCache, cacheKey, readableBlob)
+  setCachedValue(
+    blobCache,
+    cacheKey,
+    readableBlob,
+    AMA_CONTEXT_BLOB_CACHE_TTL_MS,
+    AMA_CONTEXT_BLOB_CACHE_MAX_ENTRIES,
+  )
   return readableBlob
+}
+
+async function readContextBlob(
+  blob: ContextBlobMetadata,
+  prefix: string,
+): Promise<ReadableContextBlob | null> {
+  const cacheKey = getBlobCacheKey(blob)
+  const cached = getCachedValue(blobCache, cacheKey, true)
+  if (cached !== undefined) {
+    return cached
+  }
+
+  if (blob.size > MAX_AMA_CONTEXT_BLOB_BYTES) {
+    console.warn(
+      JSON.stringify({
+        event: 'ama_context_blob_skipped_too_large',
+        prefix,
+        sizeBytes: blob.size,
+        maxBytes: MAX_AMA_CONTEXT_BLOB_BYTES,
+      }),
+    )
+    setCachedValue(
+      blobCache,
+      cacheKey,
+      null,
+      AMA_CONTEXT_BLOB_CACHE_TTL_MS,
+      AMA_CONTEXT_BLOB_CACHE_MAX_ENTRIES,
+    )
+    return null
+  }
+
+  const existingRequest = inFlightBlobs.get(cacheKey)
+  if (existingRequest) {
+    return existingRequest
+  }
+
+  const request = loadContextBlob(blob, prefix, cacheKey)
+  inFlightBlobs.set(cacheKey, request)
+  try {
+    return await request
+  } finally {
+    if (inFlightBlobs.get(cacheKey) === request) {
+      inFlightBlobs.delete(cacheKey)
+    }
+  }
 }
 
 function getSearchTerms(query: string): string[] {

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const { neonMock, sqlTagMock, transactionMock } = vi.hoisted(() => {
   const transaction = vi.fn()
@@ -445,11 +445,21 @@ describe('AMA trace collection', () => {
 })
 
 describe('AMA trace persistence', () => {
+  const consoleInfoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined)
+  const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
   beforeEach(() => {
     vi.clearAllMocks()
     clearAmaTraceClients()
+    consoleInfoSpy.mockClear()
+    consoleWarnSpy.mockClear()
     transactionMock.mockResolvedValue([[], []])
     neonMock.mockReturnValue(sqlTagMock)
+  })
+
+  afterAll(() => {
+    consoleInfoSpy.mockRestore()
+    consoleWarnSpy.mockRestore()
   })
 
   it('writes the prompt manifest and trace in one idempotent HTTP transaction with JSON fidelity', async () => {
@@ -808,5 +818,103 @@ describe('AMA trace persistence', () => {
     second.cause = first
 
     expect(isRetryableAmaTraceError(first)).toBe(false)
+  })
+
+  it('emits PII-free ama_trace_write_succeeded structured JSON logs with attempt and durationMs', async () => {
+    let clock = 1_000
+    const now = () => {
+      clock += 42
+      return clock
+    }
+    const transientError = Object.assign(new Error('transient'), { code: '08006' })
+    const writer = vi.fn().mockRejectedValueOnce(transientError).mockResolvedValueOnce(undefined)
+    const secretDatabaseUrl = 'postgresql://user:super-secret-pass@db.example/neondb'
+    const trace = createTrace({
+      provider: 'openai',
+      deploymentEnvironment: 'production',
+      finishReason: 'stop',
+    })
+
+    await persistAmaTrace(trace, {
+      databaseUrl: secretDatabaseUrl,
+      writer,
+      sleep: vi.fn().mockResolvedValue(undefined),
+      random: () => 0,
+      now,
+    })
+
+    expect(consoleInfoSpy).toHaveBeenCalledTimes(1)
+    const rawLog = String(consoleInfoSpy.mock.calls[0]?.[0])
+    expect(JSON.parse(rawLog)).toEqual({
+      event: 'ama_trace_write_succeeded',
+      traceId: trace.id,
+      attempt: 2,
+      durationMs: 42,
+      provider: 'openai',
+      deploymentEnvironment: 'production',
+      finishReason: 'stop',
+    })
+    expect(rawLog).not.toContain('How did you build this site?')
+    expect(rawLog).not.toContain('I built it with Next.js.')
+    expect(rawLog).not.toContain('server-only tool result')
+    expect(rawLog).not.toContain('super-secret-pass')
+    expect(rawLog).not.toContain(AMA_PROMPT_MANIFEST.instructions.slice(0, 24))
+  })
+
+  it('emits PII-free ama_trace_skipped structured JSON logs when disabled or missing DATABASE_URL', async () => {
+    const originalEnabled = process.env.AMA_TRACE_LOGGING_ENABLED
+    const originalDatabaseUrl = process.env.DATABASE_URL
+    const logFailure = vi.fn()
+    const trace = createTrace({
+      deploymentEnvironment: 'preview',
+    })
+
+    try {
+      process.env.AMA_TRACE_LOGGING_ENABLED = '0'
+      await persistAmaTrace(trace, { logFailure })
+
+      expect(consoleInfoSpy).toHaveBeenCalledTimes(1)
+      const disabledRawLog = String(consoleInfoSpy.mock.calls[0]?.[0])
+      expect(JSON.parse(disabledRawLog)).toEqual({
+        event: 'ama_trace_skipped',
+        traceId: trace.id,
+        reason: 'disabled',
+        deploymentEnvironment: 'preview',
+      })
+      expect(disabledRawLog).not.toContain('How did you build this site?')
+      expect(disabledRawLog).not.toContain('I built it with Next.js.')
+      expect(logFailure).not.toHaveBeenCalled()
+
+      delete process.env.AMA_TRACE_LOGGING_ENABLED
+      delete process.env.DATABASE_URL
+      consoleInfoSpy.mockClear()
+      consoleWarnSpy.mockClear()
+
+      await persistAmaTrace(trace, { logFailure })
+
+      expect(consoleWarnSpy).toHaveBeenCalledTimes(1)
+      const missingUrlRawLog = String(consoleWarnSpy.mock.calls[0]?.[0])
+      expect(JSON.parse(missingUrlRawLog)).toEqual({
+        event: 'ama_trace_skipped',
+        traceId: trace.id,
+        reason: 'missing_database_url',
+        deploymentEnvironment: 'preview',
+      })
+      expect(missingUrlRawLog).not.toContain('How did you build this site?')
+      expect(missingUrlRawLog).not.toContain('I built it with Next.js.')
+      expect(logFailure).toHaveBeenCalledTimes(1)
+    } finally {
+      if (originalEnabled === undefined) {
+        delete process.env.AMA_TRACE_LOGGING_ENABLED
+      } else {
+        process.env.AMA_TRACE_LOGGING_ENABLED = originalEnabled
+      }
+
+      if (originalDatabaseUrl === undefined) {
+        delete process.env.DATABASE_URL
+      } else {
+        process.env.DATABASE_URL = originalDatabaseUrl
+      }
+    }
   })
 })

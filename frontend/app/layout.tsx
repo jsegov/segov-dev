@@ -5,6 +5,7 @@ import './globals.css'
 import { ThemeProvider } from '@/components/theme-provider'
 import { Toaster } from '@/components/ui/toaster'
 import { Analytics } from '@vercel/analytics/next'
+import { SpeedInsights } from '@vercel/speed-insights/next'
 
 const jetbrainsMono = JetBrains_Mono({
   subsets: ['latin'],
@@ -34,6 +35,7 @@ export default function RootLayout({
           <div className="min-h-screen">{children}</div>
           <Toaster />
           <Analytics />
+          <SpeedInsights />
         </ThemeProvider>
       </body>
     </html>

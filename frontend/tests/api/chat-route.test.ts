@@ -730,7 +730,11 @@ describe('/api/chat route', () => {
     )
 
     expect(response.status).toBe(200)
-    expect(listBlobMock).toHaveBeenCalledWith({ prefix: 'work/', cursor: undefined })
+    expect(listBlobMock).toHaveBeenCalledWith({
+      prefix: 'work/',
+      cursor: undefined,
+      abortSignal: expect.any(AbortSignal),
+    })
     const result = toolOutputs.at(-1)
     expect(result).toMatchObject({
       available: true,
@@ -768,7 +772,11 @@ describe('/api/chat route', () => {
     )
 
     expect(response.status).toBe(200)
-    expect(listBlobMock).toHaveBeenCalledWith({ prefix: 'personal/', cursor: undefined })
+    expect(listBlobMock).toHaveBeenCalledWith({
+      prefix: 'personal/',
+      cursor: undefined,
+      abortSignal: expect.any(AbortSignal),
+    })
     const result = toolOutputs.at(-1)
     expect(result).toMatchObject({
       available: true,

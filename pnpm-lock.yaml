@@ -44,6 +44,9 @@ importers:
       '@vercel/edge-config':
         specifier: 1.4.3
         version: 1.4.3(@opentelemetry/api@1.9.0)(next@15.5.25(@opentelemetry/api@1.9.0)(@playwright/test@1.63.0)(@types/node@22.15.2)(react-dom@19.1.9(react@19.1.9))(react@19.1.9))
+      '@vercel/speed-insights':
+        specifier: ^2.1.1
+        version: 2.1.1(next@15.5.25(@opentelemetry/api@1.9.0)(@playwright/test@1.63.0)(@types/node@22.15.2)(react-dom@19.1.9(react@19.1.9))(react@19.1.9))(react@19.1.9)
       ai:
         specifier: ^6.0.238
         version: 6.0.238(zod@4.1.12)
@@ -1653,6 +1656,32 @@ packages:
   '@vercel/oidc@3.8.10':
     resolution: {integrity: sha512-sPw1kIfQEA6/2dB+zlAJHnhhNBRJ8t/t4HfFvKO+g0EPBA7NbCKyGovuhgAV6Mnl865ka7HqCEguIy596czdAw==}
     engines: {node: '>= 20'}
+
+  '@vercel/speed-insights@2.1.1':
+    resolution: {integrity: sha512-gaaFVQ4Rv5IfuGU5qpvN1h+A+XvezAJZOMHAziapyWqLPzq3dmS+hUNeuAJcD55zUYAfrJIMTbSh39+xElp0+Q==}
+    peerDependencies:
+      '@sveltejs/kit': ^1 || ^2 || ^3 || ^3.0.0-next.0
+      next: '>= 13'
+      nuxt: '>= 3'
+      react: ^18 || ^19 || ^19.0.0-rc
+      svelte: '>= 4'
+      vue: ^3
+      vue-router: ^4 || ^5
+    peerDependenciesMeta:
+      '@sveltejs/kit':
+        optional: true
+      next:
+        optional: true
+      nuxt:
+        optional: true
+      react:
+        optional: true
+      svelte:
+        optional: true
+      vue:
+        optional: true
+      vue-router:
+        optional: true
 
   '@vitest/coverage-v8@4.0.3':
     resolution: {integrity: sha512-I+MlLwyJRBjmJr1kFYSxoseINbIdpxIAeK10jmXgB0FUtIfdYsvM3lGAvBu5yk8WPyhefzdmbCHCc1idFbNRcg==}
@@ -5498,6 +5527,11 @@ snapshots:
       '@vercel/cli-config': 0.3.1
       '@vercel/cli-exec': 1.0.1
       jose: 5.10.0
+
+  '@vercel/speed-insights@2.1.1(next@15.5.25(@opentelemetry/api@1.9.0)(@playwright/test@1.63.0)(@types/node@22.15.2)(react-dom@19.1.9(react@19.1.9))(react@19.1.9))(react@19.1.9)':
+    optionalDependencies:
+      next: 15.5.25(@opentelemetry/api@1.9.0)(@playwright/test@1.63.0)(@types/node@22.15.2)(react-dom@19.1.9(react@19.1.9))(react@19.1.9)
+      react: 19.1.9
 
   '@vitest/coverage-v8@4.0.3(vitest@4.0.3(@types/debug@4.1.12)(@types/node@22.15.2)(happy-dom@20.0.8)(jiti@1.21.7)(yaml@2.7.1))':
     dependencies:

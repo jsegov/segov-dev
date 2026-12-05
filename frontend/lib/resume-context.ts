@@ -1,4 +1,9 @@
 import { get as getBlob } from '@vercel/blob'
+import {
+  createBlobTimeoutSignal,
+  getSanitizedErrorInfo,
+  readStreamWithinLimit,
+} from '@/lib/blob-utils'
 
 export const RESUME_UNAVAILABLE_MESSAGE =
   'Resume context is unavailable right now. For accurate details, please use the Career and Projects pages on this site.'
@@ -18,58 +23,11 @@ interface ResumeCacheEntry {
 }
 
 const resumeCache = new Map<string, ResumeCacheEntry>()
+const inFlightResumes = new Map<string, Promise<ResumeContextResult>>()
 
 export function clearResumeContextCache(): void {
   resumeCache.clear()
-}
-
-function getSanitizedErrorInfo(error: unknown): { errorName: string; errorCode: string | null } {
-  const errorName = error instanceof Error && error.name ? error.name : 'UnknownError'
-  const rawCode =
-    error !== null && typeof error === 'object' && 'code' in error
-      ? (error as { code?: unknown }).code
-      : undefined
-  const errorCode = typeof rawCode === 'string' && rawCode ? rawCode : null
-  return { errorName, errorCode }
-}
-
-async function readStreamWithinLimit(
-  stream: ReadableStream<Uint8Array>,
-  maxBytes: number,
-): Promise<{ text: string; byteLength: number } | { exceeded: true; byteLength: number }> {
-  const reader = stream.getReader()
-  const decoder = new TextDecoder()
-  let totalBytes = 0
-  let text = ''
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) {
-        break
-      }
-
-      const chunkBytes =
-        typeof value === 'string' ? Buffer.byteLength(value, 'utf8') : value.byteLength
-      totalBytes += chunkBytes
-      if (totalBytes > maxBytes) {
-        await reader.cancel().catch(() => undefined)
-        return { exceeded: true, byteLength: totalBytes }
-      }
-
-      text += typeof value === 'string' ? value : decoder.decode(value, { stream: true })
-    }
-
-    text += decoder.decode()
-    const decodedBytes = Buffer.byteLength(text, 'utf8')
-    if (decodedBytes > maxBytes) {
-      return { exceeded: true, byteLength: decodedBytes }
-    }
-
-    return { text, byteLength: Math.max(totalBytes, decodedBytes) }
-  } finally {
-    reader.releaseLock()
-  }
+  inFlightResumes.clear()
 }
 
 function unavailable(source: ResumeContextResult['source']): ResumeContextResult {
@@ -80,23 +38,14 @@ function unavailable(source: ResumeContextResult['source']): ResumeContextResult
   }
 }
 
-export async function getResumeContextFromBlob(): Promise<ResumeContextResult> {
-  const pathname = process.env.BLOB_RESUME_PATH?.trim()
-  if (!pathname) {
-    return unavailable('missing_path')
-  }
-
-  const cached = resumeCache.get(pathname)
-  if (cached) {
-    if (cached.expiresAt > Date.now()) {
-      return cached.result
-    }
-    resumeCache.delete(pathname)
-  }
-
+async function loadResumeContextFromBlob(pathname: string): Promise<ResumeContextResult> {
   try {
-    const blobResult = await getBlob(pathname, { access: 'private', useCache: false })
-    if (!blobResult || blobResult.statusCode === 304 || !blobResult.stream) {
+    const blobResult = await getBlob(pathname, {
+      access: 'private',
+      useCache: false,
+      abortSignal: createBlobTimeoutSignal(),
+    })
+    if (!blobResult?.stream) {
       return unavailable('missing_blob')
     }
 
@@ -149,5 +98,35 @@ export async function getResumeContextFromBlob(): Promise<ResumeContextResult> {
       }),
     )
     return unavailable('blob_fetch_failed')
+  }
+}
+
+export async function getResumeContextFromBlob(): Promise<ResumeContextResult> {
+  const pathname = process.env.BLOB_RESUME_PATH?.trim()
+  if (!pathname) {
+    return unavailable('missing_path')
+  }
+
+  const cached = resumeCache.get(pathname)
+  if (cached) {
+    if (cached.expiresAt > Date.now()) {
+      return cached.result
+    }
+    resumeCache.delete(pathname)
+  }
+
+  const existingRequest = inFlightResumes.get(pathname)
+  if (existingRequest) {
+    return existingRequest
+  }
+
+  const request = loadResumeContextFromBlob(pathname)
+  inFlightResumes.set(pathname, request)
+  try {
+    return await request
+  } finally {
+    if (inFlightResumes.get(pathname) === request) {
+      inFlightResumes.delete(pathname)
+    }
   }
 }
