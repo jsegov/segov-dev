@@ -371,27 +371,37 @@ export function buildDataset({ snapshotDir, policyPath, reviewsPath, fingerprint
   return manifest
 }
 
-async function snapshotOnline(outDir) {
-  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL required for snapshot acquisition')
-  const { neon } = await import('@neondatabase/serverless')
-  const sql = neon(process.env.DATABASE_URL)
-  const like = process.env.TRACE_ID_LIKE ?? 'synth-%',
-    notLike = process.env.TRACE_ID_NOT_LIKE ?? 'synth-smoke%'
+export async function snapshotOnline(outDir, options = {}) {
+  let { sql } = options
+  if (!sql) {
+    if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL required for snapshot acquisition')
+    const { neon } = await import('@neondatabase/serverless')
+    sql = neon(process.env.DATABASE_URL)
+  }
+  const like = options.like ?? process.env.TRACE_ID_LIKE ?? 'synth-%',
+    notLike = options.notLike ?? process.env.TRACE_ID_NOT_LIKE ?? 'synth-smoke%'
   const rows = []
-  let cursor = ''
+  let cursor = null
   for (;;) {
     const page =
-      await sql`SELECT * FROM ama_traces WHERE conversation_id LIKE ${like} AND conversation_id NOT LIKE ${notLike} AND id > ${cursor} ORDER BY id LIMIT 40`
+      cursor === null
+        ? await sql`SELECT * FROM public.ama_traces WHERE conversation_id LIKE ${like} AND conversation_id NOT LIKE ${notLike} ORDER BY id LIMIT 40`
+        : await sql`SELECT * FROM public.ama_traces WHERE conversation_id LIKE ${like} AND conversation_id NOT LIKE ${notLike} AND id > ${cursor}::uuid ORDER BY id LIMIT 40`
     if (!page.length) break
     rows.push(...page)
     cursor = page.at(-1).id
   }
+  const versions = [...new Set(rows.map((r) => r.system_prompt_version))].sort()
   const prompts = {}
-  for (const version of [...new Set(rows.map((r) => r.system_prompt_version))].sort()) {
-    const [prompt] =
-      await sql`SELECT version, instructions, tool_declarations, call_settings FROM ama_prompt_versions WHERE version = ${version}`
-    if (!prompt) throw new Error(`missing prompt version ${version}`)
-    prompts[version] = prompt
+  if (versions.length) {
+    const promptRows =
+      await sql`SELECT version, instructions, tool_declarations, call_settings FROM public.ama_prompt_versions WHERE version = ANY(${versions})`
+    const promptsByVersion = new Map(promptRows.map((prompt) => [prompt.version, prompt]))
+    for (const version of versions) {
+      const prompt = promptsByVersion.get(version)
+      if (!prompt) throw new Error(`missing prompt version ${version}`)
+      prompts[version] = prompt
+    }
   }
   return writeSnapshot(rows, prompts, outDir, { like, not_like: notLike })
 }
