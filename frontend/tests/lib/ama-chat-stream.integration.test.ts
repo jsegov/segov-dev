@@ -685,6 +685,7 @@ describe('production AMA route → SDK transport', () => {
     const response = await POST(
       new Request('http://localhost/api/chat', {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         signal: abort.signal,
         body: JSON.stringify({
           messages: [{ id: 'user', role: 'user', parts: [{ type: 'text', text: 'Hi' }] }],
@@ -731,6 +732,7 @@ describe('production AMA route → SDK transport', () => {
     const response = await POST(
       new Request('http://localhost/api/chat', {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           messages: [{ id: 'user', role: 'user', parts: [{ type: 'text', text: 'Hi' }] }],
         }),
@@ -774,6 +776,7 @@ describe('production AMA route → SDK transport', () => {
       const response = await POST(
         new Request('http://localhost/api/chat', {
           method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             messages: [
               untrusted,
@@ -796,6 +799,7 @@ describe('production AMA route → SDK transport', () => {
     const response = await POST(
       new Request('http://localhost/api/chat', {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           messages: [
             { id: 'aborted', role: 'assistant', parts: [{ type: 'step-start' }] },
@@ -832,7 +836,11 @@ describe('production AMA route → SDK transport', () => {
     useModel([])
     const { POST } = await import('@/app/api/chat/route')
     const response = await POST(
-      new Request('http://localhost/api/chat', { method: 'POST', body: JSON.stringify(body) }),
+      new Request('http://localhost/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
     )
     expect(response.status).toBe(400)
     expect(await response.text()).toBe('AMA_ERROR:invalid_request')

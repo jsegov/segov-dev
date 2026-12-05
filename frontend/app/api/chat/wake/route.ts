@@ -1,3 +1,5 @@
+import { createCrossOriginErrorResponse, isSameOriginRequest } from '@/lib/ama-request-guard'
+import { getAmaStreamErrorDetails } from '@/lib/ama-stream-diagnostics'
 import { wakeAmaInferenceEndpoint, type AmaWakeResult } from '@/lib/ama-wake'
 
 export const runtime = 'nodejs'
@@ -108,17 +110,22 @@ function waitForWake(entry: InFlightWake, signal?: AbortSignal): Promise<AmaWake
 }
 
 /**
- * Fired (fire-and-forget) by the chat UI on mount so a scale-to-zero
- * inference container boots while the visitor types their first message.
+ * Fired (fire-and-forget) by the chat UI on first chat intent (input focus,
+ * typing, or prompt interaction) so a scale-to-zero inference container boots
+ * while the visitor composes their first message.
  * Modal app.server returns 503 as soon as the cold container starts restoring,
  * so this route reports `warming` quickly; the chat route performs the bounded
  * readiness poll if the visitor submits before restoration completes.
  *
  * Exposure note: this is unauthenticated and can spin up a GPU container,
- * but that is the same exposure as POST /api/chat itself; Modal proxy auth
- * still rejects anyone hitting the endpoint URL directly.
+ * but same-origin checks block cross-site browser triggers and Modal proxy
+ * auth still rejects anyone hitting the endpoint URL directly.
  */
 export async function POST(req: Request) {
+  if (!isSameOriginRequest(req)) {
+    return createCrossOriginErrorResponse()
+  }
+
   const signal = req.signal
   if (signal?.aborted) {
     return createAbortedResponse()
@@ -132,10 +139,16 @@ export async function POST(req: Request) {
     }
 
     return Response.json({ status }, { headers: NO_STORE_HEADERS })
-  } catch {
+  } catch (error) {
     if (signal?.aborted) {
       return createAbortedResponse()
     }
+    console.error(
+      JSON.stringify({
+        event: 'ama_wake_route_error',
+        ...getAmaStreamErrorDetails(error, 'request'),
+      }),
+    )
     return Response.json({ status: 'failed' }, { status: 500, headers: NO_STORE_HEADERS })
   }
 }

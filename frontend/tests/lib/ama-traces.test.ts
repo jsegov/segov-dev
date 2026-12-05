@@ -95,16 +95,22 @@ function createTrace(overrides: Partial<AmaTracePayload> = {}): AmaTracePayload 
   } as AmaTracePayload
 }
 
-function createFinishEvent(provider?: string) {
-  return {
-    finishReason: 'stop',
-    providerMetadata: provider
+function createFinishEvent(providerOrMetadata?: string | Record<string, unknown>) {
+  const providerMetadata =
+    typeof providerOrMetadata === 'string'
       ? {
           gateway: {
-            provider,
+            routing: {
+              finalProvider: providerOrMetadata,
+              resolvedProvider: providerOrMetadata,
+            },
           },
         }
-      : undefined,
+      : providerOrMetadata
+
+  return {
+    finishReason: 'stop',
+    providerMetadata,
     response: {
       id: 'response-id',
       timestamp: new Date('2026-07-30T00:00:00.000Z'),
@@ -117,6 +123,14 @@ function createFinishEvent(provider?: string) {
       totalTokens: 20,
     },
   }
+}
+
+function createNeonDbError(message: string, props: { code?: string; sourceError?: unknown } = {}) {
+  const error = new Error(message) as Error & { code?: string; sourceError?: unknown }
+  error.name = 'NeonDbError'
+  error.code = props.code
+  error.sourceError = props.sourceError
+  return error
 }
 
 describe('AMA trace collection', () => {
@@ -152,6 +166,83 @@ describe('AMA trace collection', () => {
     expect(Object.isFrozen(trace?.responseMessages)).toBe(true)
   })
 
+  it('prefers gateway.routing.finalProvider over resolvedProvider and legacy gateway.provider', async () => {
+    const collector = createAmaTraceCollector({
+      conversationId: 'conversation-1',
+      requestTrigger: 'submit-message',
+      deploymentEnvironment: 'production',
+      model: 'anthropic/claude-sonnet-4',
+    })
+    collector.prepareCall({
+      prompt: inputMessages,
+    } as Parameters<typeof collector.prepareCall>[0])
+    collector.onFinish(
+      createFinishEvent({
+        gateway: {
+          provider: 'legacy-provider',
+          routing: {
+            finalProvider: 'vertex',
+            resolvedProvider: 'anthropic',
+          },
+        },
+        anthropic: { cacheCreationInputTokens: 0 },
+      }) as Parameters<typeof collector.onFinish>[0],
+    )
+
+    await expect(collector.payload).resolves.toMatchObject({
+      provider: 'vertex',
+    })
+  })
+
+  it('falls back to gateway.routing.resolvedProvider when finalProvider is absent or blank', async () => {
+    const collector = createAmaTraceCollector({
+      conversationId: 'conversation-1',
+      requestTrigger: 'submit-message',
+      deploymentEnvironment: 'production',
+      model: 'anthropic/claude-sonnet-4',
+    })
+    collector.prepareCall({
+      prompt: inputMessages,
+    } as Parameters<typeof collector.prepareCall>[0])
+    collector.onFinish(
+      createFinishEvent({
+        gateway: {
+          routing: {
+            finalProvider: '   ',
+            resolvedProvider: 'bedrock',
+          },
+        },
+      }) as Parameters<typeof collector.onFinish>[0],
+    )
+
+    await expect(collector.payload).resolves.toMatchObject({
+      provider: 'bedrock',
+    })
+  })
+
+  it('supports legacy gateway.provider metadata for backwards compatibility', async () => {
+    const collector = createAmaTraceCollector({
+      conversationId: 'conversation-1',
+      requestTrigger: 'submit-message',
+      deploymentEnvironment: 'production',
+      model: 'openai/gpt-5.6-sol',
+    })
+    collector.prepareCall({
+      prompt: inputMessages,
+    } as Parameters<typeof collector.prepareCall>[0])
+    collector.onFinish(
+      createFinishEvent({
+        gateway: {
+          provider: 'openai',
+        },
+      }) as Parameters<typeof collector.onFinish>[0],
+    )
+
+    await expect(collector.payload).resolves.toMatchObject({
+      provider: 'openai',
+    })
+  })
+
   it('stores a null provider instead of guessing when Gateway metadata omits it', async () => {
     const collector = createAmaTraceCollector({
       conversationId: 'conversation-1',
@@ -166,6 +257,66 @@ describe('AMA trace collection', () => {
 
     await expect(collector.payload).resolves.toMatchObject({
       provider: null,
+    })
+
+    const emptyGatewayCollector = createAmaTraceCollector({
+      conversationId: 'conversation-1',
+      requestTrigger: 'submit-message',
+      deploymentEnvironment: 'preview',
+      model: 'anthropic/claude-sonnet-4',
+    })
+    emptyGatewayCollector.prepareCall({
+      model: { provider: 'gateway' },
+      prompt: inputMessages,
+    } as unknown as Parameters<typeof emptyGatewayCollector.prepareCall>[0])
+    emptyGatewayCollector.onFinish(
+      createFinishEvent({
+        gateway: { routing: {} },
+        anthropic: { cacheCreationInputTokens: 0 },
+      }) as Parameters<typeof emptyGatewayCollector.onFinish>[0],
+    )
+
+    await expect(emptyGatewayCollector.payload).resolves.toMatchObject({
+      provider: null,
+    })
+  })
+
+  it('records inference provider from OpenAI-compatible providerMetadata or resolved model', async () => {
+    const metadataCollector = createAmaTraceCollector({
+      conversationId: 'conversation-1',
+      requestTrigger: 'submit-message',
+      deploymentEnvironment: 'production',
+      model: 'ama-artifact-abc123',
+    })
+    metadataCollector.prepareCall({
+      prompt: inputMessages,
+    } as Parameters<typeof metadataCollector.prepareCall>[0])
+    metadataCollector.onFinish(
+      createFinishEvent({
+        inference: {},
+      }) as Parameters<typeof metadataCollector.onFinish>[0],
+    )
+
+    await expect(metadataCollector.payload).resolves.toMatchObject({
+      provider: 'inference',
+    })
+
+    const modelFallbackCollector = createAmaTraceCollector({
+      conversationId: 'conversation-1',
+      requestTrigger: 'submit-message',
+      deploymentEnvironment: 'production',
+      model: 'tinker://checkpoint/sampler_weights/final',
+    })
+    modelFallbackCollector.prepareCall({
+      model: { provider: 'inference.chat' },
+      prompt: inputMessages,
+    } as unknown as Parameters<typeof modelFallbackCollector.prepareCall>[0])
+    modelFallbackCollector.onFinish(
+      createFinishEvent() as Parameters<typeof modelFallbackCollector.onFinish>[0],
+    )
+
+    await expect(modelFallbackCollector.payload).resolves.toMatchObject({
+      provider: 'inference',
     })
   })
 
@@ -436,6 +587,134 @@ describe('AMA trace persistence', () => {
     )
   })
 
+  it('defaults the per-attempt timeout to 6,000 ms to accommodate archived Neon cold starts', async () => {
+    vi.useFakeTimers()
+    try {
+      const logFailure = vi.fn()
+      let coldStartSignal: AbortSignal | undefined
+      const coldStartWriter = vi.fn(
+        (_trace: AmaTracePayload, signal: AbortSignal) =>
+          new Promise<void>((resolve, reject) => {
+            coldStartSignal = signal
+            const timer = setTimeout(resolve, 3_600)
+            signal.addEventListener('abort', () => {
+              clearTimeout(timer)
+              reject(new DOMException('aborted', 'AbortError'))
+            })
+          }),
+      )
+
+      const coldStartWrite = persistAmaTrace(createTrace(), {
+        writer: coldStartWriter,
+        maxAttempts: 1,
+        logFailure,
+      })
+      await vi.advanceTimersByTimeAsync(3_600)
+      await coldStartWrite
+
+      expect(coldStartWriter).toHaveBeenCalledTimes(1)
+      expect(coldStartSignal?.aborted).toBe(false)
+      expect(logFailure).not.toHaveBeenCalled()
+
+      let hangingSignal: AbortSignal | undefined
+      const hangingWriter = vi.fn(
+        (_trace: AmaTracePayload, signal: AbortSignal) =>
+          new Promise<void>((_, reject) => {
+            hangingSignal = signal
+            signal.addEventListener('abort', () =>
+              reject(new DOMException('aborted', 'AbortError')),
+            )
+          }),
+      )
+
+      const hangingWrite = persistAmaTrace(createTrace(), {
+        writer: hangingWriter,
+        maxAttempts: 1,
+        logFailure,
+      })
+      await vi.advanceTimersByTimeAsync(5_999)
+      expect(hangingSignal?.aborted).toBe(false)
+      expect(logFailure).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(1)
+      await hangingWrite
+
+      expect(hangingSignal?.aborted).toBe(true)
+      expect(logFailure).toHaveBeenCalledWith(
+        expect.objectContaining({
+          attemptCount: 1,
+          errorName: 'AmaTraceTimeoutError',
+          errorCode: 'ETIMEDOUT',
+        }),
+      )
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('retries NeonDbError fetch and 5xx proxy failures and logs sourceError codes when exhausted', async () => {
+    const proxyError = createNeonDbError('Server error (HTTP status 503): compute unavailable')
+    const recoveringWriter = vi
+      .fn()
+      .mockRejectedValueOnce(proxyError)
+      .mockResolvedValueOnce(undefined)
+    const sleep = vi.fn().mockResolvedValue(undefined)
+    const logFailure = vi.fn()
+
+    await persistAmaTrace(createTrace(), {
+      writer: recoveringWriter,
+      sleep,
+      random: () => 0,
+      logFailure,
+    })
+
+    expect(recoveringWriter).toHaveBeenCalledTimes(2)
+    expect(sleep).toHaveBeenCalledTimes(1)
+    expect(logFailure).not.toHaveBeenCalled()
+
+    const fetchError = createNeonDbError('Error connecting to database: TypeError: fetch failed', {
+      sourceError: new TypeError('fetch failed', {
+        cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }),
+      }),
+    })
+    const failingWriter = vi.fn().mockRejectedValue(fetchError)
+
+    await persistAmaTrace(createTrace(), {
+      writer: failingWriter,
+      sleep: vi.fn().mockResolvedValue(undefined),
+      random: () => 0,
+      logFailure,
+    })
+
+    expect(failingWriter).toHaveBeenCalledTimes(3)
+    expect(logFailure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attemptCount: 3,
+        errorName: 'NeonDbError',
+        errorCode: 'ECONNRESET',
+      }),
+    )
+
+    logFailure.mockClear()
+    const authWriter = vi
+      .fn()
+      .mockRejectedValue(createNeonDbError('Server error (HTTP status 401): unauthorized'))
+    await persistAmaTrace(createTrace(), {
+      writer: authWriter,
+      sleep: vi.fn(),
+      logFailure,
+    })
+
+    expect(authWriter).toHaveBeenCalledTimes(1)
+    expect(logFailure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attemptCount: 1,
+        errorName: 'NeonDbError',
+        errorCode: null,
+      }),
+    )
+  })
+
   it('handles missing configuration and the kill switch without throwing', async () => {
     const originalDatabaseUrl = process.env.DATABASE_URL
     const logFailure = vi.fn()
@@ -478,10 +757,56 @@ describe('AMA trace persistence', () => {
     [Object.assign(new Error('rollback'), { code: '40001' }), true],
     [Object.assign(new Error('locked'), { code: '55P03' }), true],
     [Object.assign(new Error('restart'), { code: '57P02' }), true],
+    [
+      createNeonDbError('Error connecting to database: TypeError: fetch failed', {
+        sourceError: new TypeError('fetch failed'),
+      }),
+      true,
+    ],
+    [
+      createNeonDbError('Error connecting to database: AbortError', {
+        sourceError: new DOMException('The operation was aborted.', 'AbortError'),
+      }),
+      true,
+    ],
+    [
+      createNeonDbError('Error connecting to database: Error: read ECONNRESET', {
+        sourceError: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }),
+      }),
+      true,
+    ],
+    [
+      createNeonDbError('Error connecting to database: socket closed', {
+        sourceError: new Error('network error', {
+          cause: Object.assign(new Error('reset'), { code: 'ECONNRESET' }),
+        }),
+      }),
+      true,
+    ],
+    [createNeonDbError('Server error (HTTP status 408): request timeout'), true],
+    [createNeonDbError('Server error (HTTP status 429): rate limit exceeded'), true],
+    [createNeonDbError('Server error (HTTP status 500): internal server error'), true],
+    [createNeonDbError('Server error (HTTP status 502): bad gateway'), true],
+    [createNeonDbError('Server error (HTTP status 503): compute starting'), true],
+    [createNeonDbError('Server error (HTTP status 504): gateway timeout'), true],
+    [createNeonDbError('Server error (HTTP status 400): bad request'), false],
+    [createNeonDbError('Server error (HTTP status 401): unauthorized'), false],
+    [createNeonDbError('Server error (HTTP status 403): forbidden'), false],
+    [createNeonDbError('Server error (HTTP status 404): not found'), false],
+    [createNeonDbError('invalid input syntax for type uuid', { code: '22P02' }), false],
     [Object.assign(new Error('authentication'), { code: '28P01' }), false],
     [Object.assign(new Error('constraint'), { code: '23503' }), false],
     [Object.assign(new Error('schema'), { code: '42P01' }), false],
   ])('classifies retryability for %#', (error, expected) => {
     expect(isRetryableAmaTraceError(error)).toBe(expected)
+  })
+
+  it('guards against cycles when traversing cause and sourceError chains', () => {
+    const first = new Error('outer') as Error & { cause?: unknown; sourceError?: unknown }
+    const second = new Error('inner') as Error & { cause?: unknown; sourceError?: unknown }
+    first.sourceError = second
+    second.cause = first
+
+    expect(isRetryableAmaTraceError(first)).toBe(false)
   })
 })

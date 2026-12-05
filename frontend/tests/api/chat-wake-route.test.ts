@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AmaWakeResult } from '@/lib/ama-wake'
 
@@ -165,5 +166,72 @@ describe('/api/chat/wake route', () => {
     expect(freshResponse.status).toBe(200)
     expect(await freshResponse.json()).toEqual({ status: 'warmed' })
     expect(wakeAmaInferenceEndpointMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('rejects cross-site browser wake requests with 403 before starting a wake probe', async () => {
+    const crossSiteFetch = await POST(
+      new Request('https://www.segov.dev/api/chat/wake', {
+        method: 'POST',
+        headers: { 'Sec-Fetch-Site': 'cross-site' },
+      }),
+    )
+    expect(crossSiteFetch.status).toBe(403)
+    expect(crossSiteFetch.headers.get('Cache-Control')).toBe('no-store')
+    expect(await crossSiteFetch.json()).toEqual({
+      error: 'Cross-site requests are not allowed.',
+    })
+
+    const mismatchedOrigin = await POST(
+      new Request('https://www.segov.dev/api/chat/wake', {
+        method: 'POST',
+        headers: { Origin: 'https://evil.example' },
+      }),
+    )
+    expect(mismatchedOrigin.status).toBe(403)
+    expect(mismatchedOrigin.headers.get('Cache-Control')).toBe('no-store')
+    expect(await mismatchedOrigin.json()).toEqual({
+      error: 'Cross-site requests are not allowed.',
+    })
+    expect(wakeAmaInferenceEndpointMock).not.toHaveBeenCalled()
+  })
+
+  it('allows same-origin wake requests including proxied production and preview hosts', async () => {
+    wakeAmaInferenceEndpointMock.mockResolvedValueOnce('warmed')
+
+    const response = await POST(
+      new Request('http://localhost:3000/api/chat/wake', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://www.segov.dev',
+          'Sec-Fetch-Site': 'same-origin',
+          'X-Forwarded-Proto': 'https',
+          'X-Forwarded-Host': 'www.segov.dev',
+        },
+      }),
+    )
+
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ status: 'warmed' })
+    expect(wakeAmaInferenceEndpointMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('logs sanitized structured error details when wake throws unexpectedly', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    wakeAmaInferenceEndpointMock.mockRejectedValueOnce(new TypeError('Failed to fetch secret-url'))
+
+    const response = await POST(new Request('http://localhost/api/chat/wake', { method: 'POST' }))
+
+    expect(response.status).toBe(500)
+    expect(response.headers.get('Cache-Control')).toBe('no-store')
+    expect(await response.json()).toEqual({ status: 'failed' })
+    expect(errorSpy).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(errorSpy.mock.calls[0]?.[0]))).toEqual({
+      event: 'ama_wake_route_error',
+      errorType: 'TypeError',
+      errorKind: 'network',
+      retryable: true,
+    })
+    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain('secret-url')
+    errorSpy.mockRestore()
   })
 })

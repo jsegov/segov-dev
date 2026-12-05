@@ -14,6 +14,19 @@ import {
 } from '@/lib/ama-stream-diagnostics'
 import { createAmaTraceCollector, persistAmaTrace, type AmaRequestTrigger } from '@/lib/ama-traces'
 import { prepareAmaGeneration } from '@/lib/ama-request-budget'
+import {
+  createCrossOriginErrorResponse,
+  createUnsupportedMediaTypeResponse,
+  hasJsonContentType,
+  isSameOriginRequest,
+  MAX_CHAT_BODY_BYTES,
+  MAX_CHAT_MESSAGE_ID_CHARS,
+  MAX_CHAT_MESSAGES,
+  MAX_CHAT_TEXT_PART_CHARS,
+  MAX_CHAT_TOTAL_USER_TEXT_CHARS,
+  readJsonBodyWithLimit,
+  sanitizeAmaConversationId,
+} from '@/lib/ama-request-guard'
 import { createAmaPublicStreamResponse } from '@/lib/ama-public-stream'
 
 export const runtime = 'nodejs'
@@ -77,10 +90,11 @@ function getFirstUserMessageId(messages: unknown[]): string | null {
 
 /** The public AMA accepts conversation text, never client-supplied tools or files. */
 function parsePublicMessages(value: unknown): UIMessage[] | null {
-  if (!Array.isArray(value) || value.length === 0) {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_CHAT_MESSAGES) {
     return null
   }
   const messages: UIMessage[] = []
+  let totalUserTextChars = 0
   for (const raw of value) {
     if (
       raw === null ||
@@ -88,6 +102,7 @@ function parsePublicMessages(value: unknown): UIMessage[] | null {
       Array.isArray(raw) ||
       typeof raw.id !== 'string' ||
       !raw.id.trim() ||
+      raw.id.length > MAX_CHAT_MESSAGE_ID_CHARS ||
       (raw.role !== 'user' && raw.role !== 'assistant') ||
       !Array.isArray(raw.parts)
     ) {
@@ -105,6 +120,15 @@ function parsePublicMessages(value: unknown): UIMessage[] | null {
       if (part.type !== 'text' || typeof part.text !== 'string') {
         return null
       }
+      if (part.text.length > MAX_CHAT_TEXT_PART_CHARS) {
+        return null
+      }
+      if (raw.role === 'user') {
+        totalUserTextChars += part.text.length
+        if (totalUserTextChars > MAX_CHAT_TOTAL_USER_TEXT_CHARS) {
+          return null
+        }
+      }
       parts.push({ type: 'text', text: part.text })
     }
     if (!parts.some((part) => part.type === 'text' && part.text.trim())) {
@@ -120,13 +144,23 @@ function parsePublicMessages(value: unknown): UIMessage[] | null {
 }
 
 export async function POST(req: Request) {
-  const requestStartedAt = Date.now()
-  let body: unknown
-  try {
-    body = await req.json()
-  } catch {
-    return createErrorResponse('invalid_request', 400)
+  if (!isSameOriginRequest(req)) {
+    return createCrossOriginErrorResponse({ includeErrorKind: true })
   }
+
+  if (!hasJsonContentType(req)) {
+    return createUnsupportedMediaTypeResponse()
+  }
+
+  const requestStartedAt = Date.now()
+  const parsedBody = await readJsonBodyWithLimit(req, MAX_CHAT_BODY_BYTES)
+  if (!parsedBody.ok) {
+    return createErrorResponse(
+      'invalid_request',
+      parsedBody.reason === 'payload_too_large' ? 413 : 400,
+    )
+  }
+  const body = parsedBody.body
 
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
     return createErrorResponse('invalid_request', 400)
@@ -147,11 +181,16 @@ export async function POST(req: Request) {
 
   try {
     const modelConfig = getAmaModelConfig()
+    const rawConversationId =
+      getFirstUserMessageId(messages) ??
+      (typeof requestBody.id === 'string' &&
+      requestBody.id.trim() &&
+      requestBody.id.length <= MAX_CHAT_MESSAGE_ID_CHARS
+        ? requestBody.id
+        : traceId)
     const activeTraceCollector = createAmaTraceCollector({
       traceId,
-      conversationId:
-        getFirstUserMessageId(messages) ??
-        (typeof requestBody.id === 'string' && requestBody.id.trim() ? requestBody.id : traceId),
+      conversationId: sanitizeAmaConversationId(rawConversationId, req),
       requestTrigger,
       deploymentEnvironment: process.env.VERCEL_ENV ?? 'development',
       model: modelConfig.model,

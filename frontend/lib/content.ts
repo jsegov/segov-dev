@@ -1,4 +1,5 @@
 import { get } from '@vercel/edge-config'
+import { unstable_cache } from 'next/cache'
 import { z } from 'zod'
 
 const AboutMeEntrySchema = z.object({
@@ -29,6 +30,8 @@ const SiteContentSchema = z.object({
 })
 
 const SITE_CONTENT_KEY = 'siteContent'
+export const SITE_CONTENT_REVALIDATE_SECONDS = 300
+export const SITE_CONTENT_CACHE_TAG = 'site-content'
 
 // Types for content
 export type AboutMeEntry = z.infer<typeof AboutMeEntrySchema>
@@ -36,8 +39,19 @@ export type CareerEntry = z.infer<typeof CareerEntrySchema>
 export type ProjectEntry = z.infer<typeof ProjectEntrySchema>
 export type SiteContent = z.infer<typeof SiteContentSchema>
 
-async function getSiteContent(): Promise<SiteContent> {
-  if (!process.env.EDGE_CONFIG) {
+function isMissingIncrementalCacheError(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false
+  }
+
+  const nextErrorCode = (error as Error & { __NEXT_ERROR_CODE?: string }).__NEXT_ERROR_CODE
+  return (
+    nextErrorCode === 'E469' || error.message.includes('incrementalCache missing in unstable_cache')
+  )
+}
+
+async function fetchSiteContentFromEdgeConfig(): Promise<SiteContent> {
+  if (!process.env.EDGE_CONFIG?.trim()) {
     throw new Error('EDGE_CONFIG env var is required to load site content')
   }
 
@@ -58,6 +72,30 @@ async function getSiteContent(): Promise<SiteContent> {
   }
 
   return parsedContent.data
+}
+
+const getCachedSiteContent = unstable_cache(
+  fetchSiteContentFromEdgeConfig,
+  [SITE_CONTENT_CACHE_TAG],
+  {
+    revalidate: SITE_CONTENT_REVALIDATE_SECONDS,
+    tags: [SITE_CONTENT_CACHE_TAG],
+  },
+)
+
+async function getSiteContent(): Promise<SiteContent> {
+  if (!process.env.EDGE_CONFIG?.trim()) {
+    throw new Error('EDGE_CONFIG env var is required to load site content')
+  }
+
+  try {
+    return await getCachedSiteContent()
+  } catch (error) {
+    if (isMissingIncrementalCacheError(error)) {
+      return fetchSiteContentFromEdgeConfig()
+    }
+    throw error
+  }
 }
 
 // Fetch about me content

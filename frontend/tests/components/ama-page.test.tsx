@@ -990,4 +990,71 @@ describe('AMA page', () => {
       screen.queryByText('What backend or platform work have you done?'),
     ).not.toBeInTheDocument()
   })
+
+  it('does not call /api/chat/wake on mount and wakes at most once after input focus and typing', () => {
+    const fetchMock = vi.mocked(globalThis.fetch)
+
+    render(<AMAPage />)
+
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    fireEvent.focus(input)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledWith('/api/chat/wake', { method: 'POST' })
+
+    fireEvent.focus(input)
+    fireEvent.change(input, { target: { value: 'Tell me about your career' } })
+    fireEvent.change(input, { target: { value: 'Tell me about your career?' } })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('wakes once on first input change even without a prior focus event', () => {
+    const fetchMock = vi.mocked(globalThis.fetch)
+
+    render(<AMAPage />)
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    fireEvent.change(input, { target: { value: 'Hi' } })
+    fireEvent.change(input, { target: { value: 'Hi there' } })
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledWith('/api/chat/wake', { method: 'POST' })
+  })
+
+  it('wakes once when clicking a suggested prompt and does not re-wake on later input focus', () => {
+    const fetchMock = vi.mocked(globalThis.fetch)
+    useChatMock.mockReturnValue({
+      status: 'ready',
+      error: undefined,
+      clearError: clearErrorMock,
+      regenerate: regenerateMock,
+      sendMessage: sendMessageMock,
+      setMessages: setMessagesMock,
+      stop: stopMock,
+      messages: [
+        {
+          id: 'initial',
+          role: 'assistant',
+          parts: [
+            {
+              type: 'text',
+              text: 'segov@terminal:~$ ./ama \nAsk me anything about my work and projects.',
+            },
+          ],
+        },
+      ],
+    })
+
+    render(<AMAPage />)
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByText('Tell me about your career'))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledWith('/api/chat/wake', { method: 'POST' })
+
+    fireEvent.focus(screen.getByRole('textbox', { name: 'Ask a question' }))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
 })

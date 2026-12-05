@@ -261,7 +261,15 @@ export default function AMAPage() {
   const [completedAnnouncement, setCompletedAnnouncement] = useState('')
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const hasReportedStorageError = useRef(false)
+  const hasWokenRef = useRef(false)
   const { toast } = useToast()
+  const triggerWake = useCallback(() => {
+    if (hasWokenRef.current) {
+      return
+    }
+    hasWokenRef.current = true
+    void fetch('/api/chat/wake', { method: 'POST' }).catch(() => undefined)
+  }, [])
   const reportStorageError = useCallback(() => {
     if (hasReportedStorageError.current) {
       return
@@ -362,13 +370,6 @@ export default function AMAPage() {
     }
     setHasHydratedMessages(true)
   }, [setMessages, reportStorageError])
-
-  // Fire-and-forget: pre-warm a scale-to-zero inference backend so its cold
-  // start overlaps with the visitor typing their first message. Server route
-  // no-ops when the gateway path is active.
-  useEffect(() => {
-    void fetch('/api/chat/wake', { method: 'POST' }).catch(() => undefined)
-  }, [])
 
   useEffect(() => {
     scrollToBottom()
@@ -576,7 +577,10 @@ export default function AMAPage() {
                   <button
                     key={suggestion}
                     type="button"
-                    onClick={() => void submitText(suggestion)}
+                    onClick={() => {
+                      triggerWake()
+                      void submitText(suggestion)
+                    }}
                     className="rounded border border-border/30 px-2 py-1 text-left text-xs text-muted-foreground transition-colors hover:border-border hover:text-foreground"
                   >
                     {suggestion}
@@ -590,7 +594,10 @@ export default function AMAPage() {
                   <button
                     key={suggestion}
                     type="button"
-                    onClick={() => void submitText(suggestion)}
+                    onClick={() => {
+                      triggerWake()
+                      void submitText(suggestion)
+                    }}
                     className="rounded border border-border/30 px-2 py-1 text-left text-xs text-muted-foreground transition-colors hover:border-border hover:text-foreground"
                   >
                     {suggestion}
@@ -614,7 +621,11 @@ export default function AMAPage() {
                   aria-label="Ask a question"
                   type="text"
                   value={input}
-                  onChange={(e) => setInput(e.target.value)}
+                  onFocus={triggerWake}
+                  onChange={(e) => {
+                    triggerWake()
+                    setInput(e.target.value)
+                  }}
                   className="terminal-input flex-1 font-mono"
                   disabled={isLoading}
                 />

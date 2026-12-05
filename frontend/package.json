@@ -32,7 +32,7 @@
     "@radix-ui/react-slot": "1.1.1",
     "@radix-ui/react-toast": "1.2.15",
     "@vercel/analytics": "1.6.1",
-    "@vercel/blob": "^2.0.0",
+    "@vercel/blob": "^2.9.0",
     "@vercel/edge-config": "1.4.3",
     "ai": "^6.0.238",
     "class-variance-authority": "^0.7.1",

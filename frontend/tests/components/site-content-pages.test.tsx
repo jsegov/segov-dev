@@ -3,17 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen } from '@testing-library/react'
 ;(globalThis as typeof globalThis & { React: typeof React }).React = React
 
-const { connectionMock, getAboutMeMock, getCareerEntriesMock, getProjectsMock } = vi.hoisted(
-  () => ({
-    connectionMock: vi.fn(),
-    getAboutMeMock: vi.fn(),
-    getCareerEntriesMock: vi.fn(),
-    getProjectsMock: vi.fn(),
-  }),
-)
-
-vi.mock('next/server', () => ({
-  connection: connectionMock,
+const { getAboutMeMock, getCareerEntriesMock, getProjectsMock } = vi.hoisted(() => ({
+  getAboutMeMock: vi.fn(),
+  getCareerEntriesMock: vi.fn(),
+  getProjectsMock: vi.fn(),
 }))
 
 vi.mock('next/link', () => ({
@@ -34,14 +27,13 @@ vi.mock('@/lib/content', () => ({
   getProjects: getProjectsMock,
 }))
 
-import Home from '@/app/page'
-import CareerPage from '@/app/career/page'
-import ProjectsPage from '@/app/projects/page'
+import Home, { revalidate as homeRevalidate } from '@/app/page'
+import CareerPage, { revalidate as careerRevalidate } from '@/app/career/page'
+import ProjectsPage, { revalidate as projectsRevalidate } from '@/app/projects/page'
 
 describe('pages backed by Edge Config content', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    connectionMock.mockResolvedValue(undefined)
     vi.spyOn(console, 'error').mockImplementation(() => {})
     vi.spyOn(console, 'log').mockImplementation(() => {})
   })
@@ -49,6 +41,12 @@ describe('pages backed by Edge Config content', () => {
   afterEach(() => {
     cleanup()
     vi.restoreAllMocks()
+  })
+
+  it('configures 5-minute ISR on home, career, and projects pages', () => {
+    expect(homeRevalidate).toBe(300)
+    expect(careerRevalidate).toBe(300)
+    expect(projectsRevalidate).toBe(300)
   })
 
   it('renders about copy on the home page', async () => {
@@ -59,7 +57,6 @@ describe('pages backed by Edge Config content', () => {
     render(await Home())
 
     expect(screen.getByText('About copy from Edge Config')).toBeInTheDocument()
-    expect(connectionMock).toHaveBeenCalled()
   })
 
   it('renders the home page error state when about content fails', async () => {
