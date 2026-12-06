@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import pytest
 from ama_training.provenance import digest, seal, write
@@ -844,6 +845,7 @@ def test_select_commits_registry_before_writing_decision_and_refuses_overwrite(
     with pytest.raises(OSError):
         lock(release_files)
     assert not (root / "decision.json").exists()
+    assert not list(root.glob("decision.json.*.tmp"))
     assert load_registry(root / "registry.json")["decisions"] == {}
 
 
@@ -1032,4 +1034,63 @@ def test_weakened_or_invalid_policy_is_rejected(release_files, field, value):
     write(root / "policy.json", seal(policy))
     with pytest.raises(ValueError, match="release policy"):
         lock(release_files)
+    assert load_registry(root / "registry.json")["decisions"] == {}
+
+
+def test_select_does_not_lock_registry_when_output_parent_is_a_file(release_files):
+    root, _, _ = release_files
+    file_parent = root / "not-a-dir"
+    file_parent.write_text("file")
+    with pytest.raises(FileExistsError):
+        select(
+            root / "registry.json",
+            root / "policy.json",
+            root / "bundle.json",
+            file_parent / "decision.json",
+        )
+    assert load_registry(root / "registry.json")["decisions"] == {}
+
+    with pytest.raises(NotADirectoryError):
+        select(
+            root / "registry.json",
+            root / "policy.json",
+            root / "bundle.json",
+            file_parent / "nested" / "decision.json",
+        )
+    assert load_registry(root / "registry.json")["decisions"] == {}
+
+    decision = lock(release_files)
+    assert decision["winner"]["candidate_id"] == "high-score"
+    assert (root / "decision.json").exists()
+
+
+def test_select_rolls_back_registry_when_publish_link_fails(release_files, monkeypatch):
+    root, _, _ = release_files
+    original_link = os.link
+
+    def fail_link(src, dst):
+        if Path(dst) == root / "decision.json":
+            raise OSError("simulated publish link failure")
+        return original_link(src, dst)
+
+    monkeypatch.setattr(os, "link", fail_link)
+    with pytest.raises(OSError, match="simulated publish link failure"):
+        lock(release_files)
+    assert not (root / "decision.json").exists()
+    assert not list(root.glob("decision.json.*.tmp"))
+    assert load_registry(root / "registry.json")["decisions"] == {}
+
+    monkeypatch.setattr(os, "link", original_link)
+    decision = lock(release_files)
+    assert decision["winner"]["candidate_id"] == "high-score"
+    assert (root / "decision.json").exists()
+
+
+def test_select_rejects_broken_symlink_output_without_locking_registry(release_files):
+    root, _, _ = release_files
+    broken = root / "decision.json"
+    broken.symlink_to(root / "missing-target.json")
+    with pytest.raises(FileExistsError):
+        lock(release_files)
+    assert broken.is_symlink()
     assert load_registry(root / "registry.json")["decisions"] == {}

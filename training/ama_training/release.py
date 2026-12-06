@@ -41,7 +41,7 @@ EVALUATION_CONFIG_KEYS = (
 )
 
 
-def _write_exclusive(path, value):
+def _stage_exclusive(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + f".{uuid.uuid4()}.tmp")
@@ -50,15 +50,24 @@ def _write_exclusive(path, value):
             stream.write(json.dumps(canonical(value), indent=2, ensure_ascii=False) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.link(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    return temporary
+
+
+def _publish_staged(temporary, path):
+    path = Path(path)
+    os.link(temporary, path)
+    try:
         directory = os.open(path.parent, os.O_RDONLY)
         try:
             os.fsync(directory)
         finally:
             os.close(directory)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return value
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
 
 
 def _bound(report, selected):
@@ -386,16 +395,36 @@ def select(registry_path, policy_path, bundle_path, output):
         }
     )
     output_path = Path(output)
-    with transaction(registry_path) as registry:
-        final_hash = policy["final_dataset_sha256"]
-        if final_hash in registry["decisions"]:
-            raise ValueError(
-                "this frozen final dataset already has a locked decision; no runner-up or reselection"
-            )
-        if output_path.exists():
-            raise FileExistsError(f"selection decision output already exists: {output_path}")
-        registry["decisions"][final_hash] = {"status": "locked", "decision": decision}
-    _write_exclusive(output_path, decision)
+    final_hash = policy["final_dataset_sha256"]
+    temporary = None
+    committed = False
+    try:
+        with transaction(registry_path) as registry:
+            if final_hash in registry["decisions"]:
+                raise ValueError(
+                    "this frozen final dataset already has a locked decision; no runner-up or reselection"
+                )
+            if output_path.exists() or output_path.is_symlink():
+                raise FileExistsError(f"selection decision output already exists: {output_path}")
+            temporary = _stage_exclusive(output_path, decision)
+            registry["decisions"][final_hash] = {"status": "locked", "decision": decision}
+        committed = True
+        _publish_staged(temporary, output_path)
+    except BaseException:
+        if committed:
+            with transaction(registry_path) as registry:
+                state = registry["decisions"].get(final_hash)
+                if (
+                    state
+                    and state.get("status") == "locked"
+                    and state.get("decision", {}).get("artifact_sha256")
+                    == decision["artifact_sha256"]
+                ):
+                    registry["decisions"].pop(final_hash, None)
+        raise
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     return decision
 
 
