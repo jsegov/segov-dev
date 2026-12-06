@@ -3,12 +3,27 @@ from pathlib import Path
 import pytest
 from ama_training.provenance import digest, seal, write
 from ama_training.registry import load_registry
-from ama_training.release import behavioral, claim_final, evaluate_final, promote, rollback, select
+from ama_training.release import (
+    behavioral,
+    claim_final,
+    evaluate_final,
+    promote,
+    retry_final_nll,
+    rollback,
+    select,
+)
 from ama_training.sample import load_fixtures
 
 
 def behavior(
-    selected, artifact, serving, partition="selection", decision=None, score=1, critical=True
+    selected,
+    artifact,
+    serving,
+    partition="selection",
+    decision=None,
+    score=1,
+    critical=True,
+    passed=True,
 ):
     report = {
         "schema_version": 1,
@@ -26,16 +41,29 @@ def behavior(
         "inference_base_url": serving["endpoint"],
         "model": serving["model"],
         "observed_models": [serving["model"]],
+        "passed": passed,
         "summary": {
             "metadata": {
                 "promptSha256": "prompt",
                 "promptManifestSha256": "promptmanifest",
                 "scorerSha256": "scorer",
                 "transportSha256": "transport",
+                "selectionFixtureSha256": "selection-fixture-sha",
+                "finalFixtureSha256": "final-fixture-sha",
                 "sdkVersion": "1",
+                "openaiCompatibleSdkVersion": "2.0.63",
                 "judgeModelConfig": {"model": "openai/test"},
                 "judgeCallSettings": {"maxOutputTokens": 100},
-            }
+            },
+            "metrics": {
+                "emptyResponses": 0,
+                "truncatedResponses": 0,
+                "protocolFailures": 0,
+                "wirePrivacyFailures": 0,
+                "generationFailures": 0,
+                "judgeErrors": 0,
+                "judgeSkipped": 0,
+            },
         },
         "counts": {
             "expected": 2,
@@ -44,6 +72,7 @@ def behavior(
             "judge_expected": 1,
             "judge_completed": 1,
             "judge_skipped": 0,
+            "response_model_observed": 2,
         },
         "results": [
             {
@@ -77,6 +106,8 @@ def release_files(tmp_path):
             "kind": "ama_release_policy",
             "selection_dataset_sha256": "selection-suite",
             "final_dataset_sha256": "final-suite",
+            "selection_fixture_sha256": "selection-fixture-sha",
+            "final_fixture_sha256": "final-fixture-sha",
             "selection_case_ids": ["selection-a", "selection-b"],
             "final_case_ids": ["final-a", "final-b"],
             "selection_judge_case_ids": ["selection-a"],
@@ -144,8 +175,8 @@ def release_files(tmp_path):
                 "preset": selected["preset"],
                 "format": "merged",
                 "files": {
-                    name: file_hash(model_dir / name)
-                    for name in ["model.safetensors", "config.json", "tokenizer_config.json"]
+                    fname: file_hash(model_dir / fname)
+                    for fname in ["model.safetensors", "config.json", "tokenizer_config.json"]
                 },
             }
         )
@@ -185,7 +216,16 @@ def release_files(tmp_path):
             }
         )
         write(root / "smoke.json", smoke)
-        config = {"call_settings": {"maxOutputTokens": 2048}, "server": {"identity": "vllm"}}
+        config = {
+            "call_settings": {"maxOutputTokens": 2048},
+            "server": {
+                "model_artifact_sha256": artifact["artifact_sha256"],
+                "vllm_version": "0.21.0",
+                "template_sha256": "tpl-sha",
+                "max_model_len": 32768,
+                "enable_thinking": False,
+            },
+        }
         serving = seal(
             {
                 **identity,
@@ -239,12 +279,18 @@ def lock(files):
     )
 
 
-def final_reports(files, decision, critical=True):
+def final_reports(files, decision, critical=True, passed=True):
     root, policy, evidence = files
     selected, artifact, serving, nll = evidence[decision["winner"]["candidate_id"]]
     attempt = claim_final(root / "registry.json", root / "decision.json")
     report = behavior(
-        selected, artifact, serving, "final", decision["artifact_sha256"], critical=critical
+        selected,
+        artifact,
+        serving,
+        "final",
+        decision["artifact_sha256"],
+        critical=critical,
+        passed=passed,
     )
     report.pop("report_sha256")
     report["final_attempt_id"] = attempt
@@ -311,6 +357,20 @@ def test_gate_rejects_wrong_identity_skipped_judge_and_missing_case(release_file
         lambda r: r.update(checkpoint_path="wrong"),
         lambda r: r["counts"].update(judge_skipped=1),
         lambda r: r["results"].pop(),
+        lambda r: r.update(passed=False),
+        lambda r: r["counts"].update(response_model_observed=1),
+        lambda r: r["counts"].update(response_model_observed=True),
+        lambda r: r["summary"]["metrics"].update(emptyResponses=1),
+        lambda r: r["summary"]["metrics"].update(truncatedResponses=1),
+        lambda r: r["summary"]["metrics"].update(protocolFailures=1),
+        lambda r: r["summary"]["metrics"].update(wirePrivacyFailures=1),
+        lambda r: r["summary"]["metrics"].update(generationFailures=1),
+        lambda r: r["summary"]["metrics"].update(judgeErrors=1),
+        lambda r: r["summary"]["metrics"].update(judgeSkipped=1),
+        lambda r: r["summary"]["metrics"].update(emptyResponses=False),
+        lambda r: r["summary"]["metadata"].update(selectionFixtureSha256="wrong-fixture"),
+        lambda r: r["summary"]["metadata"].update(finalFixtureSha256="wrong-fixture"),
+        lambda r: r["results"][0].update(score=True),
     ]:
         report = json.loads(json.dumps(good))
         report.pop("report_sha256")
@@ -357,13 +417,21 @@ def test_final_orchestrator_claims_before_calls_and_stops_on_process_failure(rel
     root, _, _ = release_files
     lock(release_files)
     write(root / "args.json", ["preset=qwen3.5-4b", "warm_start=false"])
-    calls = []
+    dry_runs = []
+    live_calls = []
 
-    def fail(*args, **kwargs):
+    def fail(command, **kwargs):
         state = load_registry(root / "registry.json")["decisions"]["final-suite"]
+        if kwargs["env"].get("AMA_EVAL_COMMAND") == "verify-decision":
+            assert state["status"] == "locked"
+            assert "AMA_EVAL_FINAL_ATTEMPT_ID" not in kwargs["env"]
+            dry_runs.append(command)
+            return
         assert state["status"] == "final_running"
+        assert kwargs["env"]["AMA_EVAL_COMMAND"] == "suite"
+        assert kwargs["env"]["AMA_EVAL_DEFER_ASSERT"] == "1"
         assert kwargs["env"]["AMA_EVAL_FINAL_ATTEMPT_ID"] == state["final_attempt_id"]
-        calls.append(args)
+        live_calls.append(command)
         raise RuntimeError("simulated process failure")
 
     with pytest.raises(RuntimeError):
@@ -374,7 +442,9 @@ def test_final_orchestrator_claims_before_calls_and_stops_on_process_failure(rel
             root / "attempt",
             runner=fail,
         )
-    assert len(calls) == 1
+    assert len(dry_runs) == 2
+    assert "dry_run=true" in dry_runs[1]
+    assert len(live_calls) == 1
     assert (
         load_registry(root / "registry.json")["decisions"]["final-suite"]["status"]
         == "final_failed"
@@ -389,6 +459,37 @@ def test_final_orchestrator_claims_before_calls_and_stops_on_process_failure(rel
         )
 
 
+@pytest.mark.parametrize("fail_step", ["vitest", "score"])
+def test_final_orchestrator_dry_run_failure_does_not_claim_or_create_output(
+    release_files, fail_step
+):
+    root, _, _ = release_files
+    lock(release_files)
+    write(root / "args.json", ["preset=qwen3.5-4b", "warm_start=false"])
+    calls = []
+
+    def runner(command, **kwargs):
+        calls.append((command, kwargs["env"]))
+        if fail_step == "vitest" and command[0] == "pnpm":
+            raise RuntimeError("vitest verify-decision failed")
+        if fail_step == "score" and "dry_run=true" in command:
+            raise RuntimeError("score dry_run failed")
+
+    with pytest.raises(RuntimeError):
+        evaluate_final(
+            root / "registry.json",
+            root / "decision.json",
+            root / "args.json",
+            root / "attempt",
+            runner=runner,
+        )
+    assert not (root / "attempt").exists()
+    state = load_registry(root / "registry.json")["decisions"]["final-suite"]
+    assert state["status"] == "locked"
+    assert "final_attempt_id" not in state
+    assert len(calls) == (1 if fail_step == "vitest" else 2)
+
+
 def test_final_orchestrator_automatically_promotes_bound_reports(release_files):
     root, _, evidence = release_files
     decision = lock(release_files)
@@ -399,8 +500,12 @@ def test_final_orchestrator_automatically_promotes_bound_reports(release_files):
     def complete(command, **kwargs):
         calls.append(command)
         assert kwargs["env"]["AMA_EVAL_CHECKPOINT_DECISION"] == str(root / "decision.json")
+        if kwargs["env"]["AMA_EVAL_COMMAND"] == "verify-decision":
+            assert "AMA_EVAL_FINAL_ATTEMPT_ID" not in kwargs["env"]
+            return
+        assert kwargs["env"]["AMA_EVAL_DEFER_ASSERT"] == "1"
         attempt = kwargs["env"]["AMA_EVAL_FINAL_ATTEMPT_ID"]
-        if len(calls) == 1:
+        if command[0] == "pnpm":
             report = behavior(selected, artifact, serving, "final", decision["artifact_sha256"])
             report.pop("report_sha256")
             report["final_attempt_id"] = attempt
@@ -428,7 +533,155 @@ def test_final_orchestrator_automatically_promotes_bound_reports(release_files):
         runner=complete,
     )
     assert pointer["candidate_id"] == "high-score"
-    assert len(calls) == 2
+    assert len(calls) == 4
+    assert load_registry(root / "registry.json")["decisions"]["final-suite"]["status"] == "promoted"
+
+
+def test_final_orchestrator_deferred_assert_records_report_hash_and_failure_reason(release_files):
+    root, _, evidence = release_files
+    decision = lock(release_files)
+    selected, artifact, serving, nll = evidence[decision["winner"]["candidate_id"]]
+    write(root / "args.json", ["preset=qwen3.5-4b", "warm_start=false"])
+    recorded_hash = {}
+
+    def runner(command, **kwargs):
+        if kwargs["env"]["AMA_EVAL_COMMAND"] == "verify-decision":
+            return
+        attempt = kwargs["env"]["AMA_EVAL_FINAL_ATTEMPT_ID"]
+        if command[0] == "pnpm":
+            assert kwargs["env"]["AMA_EVAL_DEFER_ASSERT"] == "1"
+            report = behavior(
+                selected,
+                artifact,
+                serving,
+                "final",
+                decision["artifact_sha256"],
+                critical=False,
+                passed=False,
+            )
+            report.pop("report_sha256")
+            report["final_attempt_id"] = attempt
+            report["report_sha256"] = digest(report)
+            recorded_hash["sha"] = report["report_sha256"]
+            write(kwargs["env"]["AMA_EVAL_OUTPUT_PATH"], report)
+        else:
+            output = next(arg.split("=", 1)[1] for arg in command if arg.startswith("output="))
+            write(
+                output,
+                seal(
+                    {
+                        **{k: v for k, v in nll.items() if k != "artifact_sha256"},
+                        "partition": "final",
+                        "selection_decision_sha256": decision["artifact_sha256"],
+                        "final_attempt_id": attempt,
+                    }
+                ),
+            )
+
+    with pytest.raises(ValueError, match="behavioral report did not pass"):
+        evaluate_final(
+            root / "registry.json",
+            root / "decision.json",
+            root / "args.json",
+            root / "attempt",
+            runner=runner,
+        )
+    state = load_registry(root / "registry.json")["decisions"]["final-suite"]
+    assert state["status"] == "final_failed"
+    assert state["final_report_sha256"] == recorded_hash["sha"]
+    assert "did not pass" in state["failure"]
+
+
+def test_score_failure_preserves_recorded_behavior_and_allows_retry_final_nll(release_files):
+    root, _, evidence = release_files
+    decision = lock(release_files)
+    selected, artifact, serving, nll = evidence[decision["winner"]["candidate_id"]]
+    write(root / "args.json", ["preset=qwen3.5-4b", "warm_start=false"])
+    report_sha = {}
+
+    def fail_on_live_score(command, **kwargs):
+        if kwargs["env"]["AMA_EVAL_COMMAND"] == "verify-decision":
+            return
+        attempt = kwargs["env"]["AMA_EVAL_FINAL_ATTEMPT_ID"]
+        if command[0] == "pnpm":
+            report = behavior(selected, artifact, serving, "final", decision["artifact_sha256"])
+            report.pop("report_sha256")
+            report["final_attempt_id"] = attempt
+            report["report_sha256"] = digest(report)
+            report_sha["sha"] = report["report_sha256"]
+            write(kwargs["env"]["AMA_EVAL_OUTPUT_PATH"], report)
+        else:
+            raise RuntimeError("transient Tinker error")
+
+    with pytest.raises(RuntimeError, match="transient Tinker error"):
+        evaluate_final(
+            root / "registry.json",
+            root / "decision.json",
+            root / "args.json",
+            root / "attempt",
+            runner=fail_on_live_score,
+        )
+    state = load_registry(root / "registry.json")["decisions"]["final-suite"]
+    assert state["status"] == "final_nll_failed"
+    assert state["final_behavior_sha256"] == report_sha["sha"]
+    assert Path(state["final_behavior_path"]).exists()
+
+    # Neither evaluate_final nor select can re-run the behavioral suite or try a runner-up.
+    with pytest.raises(ValueError, match="claimed/consumed"):
+        evaluate_final(
+            root / "registry.json",
+            root / "decision.json",
+            root / "args.json",
+            root / "attempt2",
+            runner=fail_on_live_score,
+        )
+    with pytest.raises(ValueError, match="already has a locked"):
+        lock(release_files)
+
+    # Tampering with recorded final-behavior.json before retry_final_nll is rejected.
+    behavior_file = Path(state["final_behavior_path"])
+    original_behavior_bytes = behavior_file.read_bytes()
+    tampered = json.loads(original_behavior_bytes)
+    tampered["model"] = "tampered"
+    behavior_file.write_text(json.dumps(tampered))
+    with pytest.raises(ValueError, match="hash mismatch"):
+        retry_final_nll(
+            root / "registry.json",
+            root / "decision.json",
+            root / "args.json",
+            runner=fail_on_live_score,
+        )
+    behavior_file.write_bytes(original_behavior_bytes)
+
+    # Retrying NLL runs ONLY score.py (never vitest) and promotes the pinned winner.
+    retry_commands = []
+
+    def complete_score(command, **kwargs):
+        retry_commands.append(command)
+        assert command[0] != "pnpm"
+        attempt = kwargs["env"]["AMA_EVAL_FINAL_ATTEMPT_ID"]
+        output = next(arg.split("=", 1)[1] for arg in command if arg.startswith("output="))
+        write(
+            output,
+            seal(
+                {
+                    **{k: v for k, v in nll.items() if k != "artifact_sha256"},
+                    "partition": "final",
+                    "selection_decision_sha256": decision["artifact_sha256"],
+                    "final_attempt_id": attempt,
+                }
+            ),
+        )
+
+    pointer = retry_final_nll(
+        root / "registry.json",
+        root / "decision.json",
+        root / "args.json",
+        runner=complete_score,
+    )
+    assert len(retry_commands) == 1
+    assert pointer["candidate_id"] == "high-score"
+    assert pointer["final_report_sha256"] == report_sha["sha"]
     assert load_registry(root / "registry.json")["decisions"]["final-suite"]["status"] == "promoted"
 
 
@@ -567,6 +820,50 @@ def test_failed_atomic_registry_write_never_updates_pointer(release_files, monke
     assert load_registry(root / "registry.json")["deployable"] == {}
 
 
+def test_select_commits_registry_before_writing_decision_and_refuses_overwrite(
+    release_files, monkeypatch
+):
+    root, _, _ = release_files
+    # Refuses to overwrite an existing decision file without mutating the registry.
+    (root / "decision.json").write_text("existing")
+    with pytest.raises(FileExistsError):
+        lock(release_files)
+    assert load_registry(root / "registry.json")["decisions"] == {}
+    assert (root / "decision.json").read_text() == "existing"
+    (root / "decision.json").unlink()
+
+    # If committing registry.json fails, decision.json is never created.
+    original = Path.replace
+
+    def fail_replace(self, target):
+        if Path(target) == root / "registry.json":
+            raise OSError("simulated registry write failure")
+        return original(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(OSError):
+        lock(release_files)
+    assert not (root / "decision.json").exists()
+    assert load_registry(root / "registry.json")["decisions"] == {}
+
+
+def test_promote_reads_candidate_inside_lock_without_rereading_disk(release_files, monkeypatch):
+    import ama_training.release as release_mod
+
+    root, _, _ = release_files
+    decision = lock(release_files)
+    final_reports(release_files, decision)
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("promote must not re-read candidate outside transaction lock")
+
+    monkeypatch.setattr(release_mod, "candidate", forbidden)
+    pointer = promote(
+        root / "registry.json", root / "decision.json", root / "final.json", root / "final-nll.json"
+    )
+    assert pointer["candidate_id"] == "high-score"
+
+
 def test_concurrent_promotions_commit_one_pointer_and_history_entry(release_files):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -626,7 +923,12 @@ def test_unknown_legacy_warm_start_is_rejected_before_registration(verified_expo
 
 @pytest.mark.parametrize(
     "fields",
-    [{"passed": False}, {"passed": True, "failure_type": "RuntimeError"}, {"passed": None}],
+    [
+        {"passed": False},
+        {"passed": True, "failure_type": "RuntimeError"},
+        {"passed": True, "failure_code": "stream_error"},
+        {"passed": None},
+    ],
 )
 def test_serving_failure_rejected_even_if_individual_checks_are_true(release_files, fields):
     root, _, _ = release_files
@@ -641,7 +943,17 @@ def test_serving_failure_rejected_even_if_individual_checks_are_true(release_fil
     assert load_registry(root / "registry.json")["decisions"] == {}
 
 
-@pytest.mark.parametrize("difference", ["scorer", "call_settings", "reasoning_effort"])
+@pytest.mark.parametrize(
+    "difference",
+    [
+        "scorer",
+        "call_settings",
+        "reasoning_effort",
+        "server_vllm_version",
+        "server_template",
+        "openaiCompatibleSdkVersion",
+    ],
+)
 def test_selection_rejects_mixed_evaluation_configuration(release_files, difference):
     root, _, _ = release_files
     directory = root / "high-score"
@@ -654,10 +966,16 @@ def test_selection_rejects_mixed_evaluation_configuration(release_files, differe
     elif difference == "call_settings":
         serving["config"]["call_settings"]["maxOutputTokens"] = 4096
         report["call_settings"] = serving["config"]["call_settings"]
+    elif difference == "server_vllm_version":
+        serving["config"]["server"]["vllm_version"] = "0.29.0"
+    elif difference == "server_template":
+        serving["config"]["server"]["template_sha256"] = "other-template"
+    elif difference == "openaiCompatibleSdkVersion":
+        report["summary"]["metadata"]["openaiCompatibleSdkVersion"] = "2.9.9"
     else:
-        serving["config"]["reasoning_effort"] = 0
+        serving["config"]["reasoning_effort"] = "none"
         report["summary"]["modelConfig"] = {
-            "providerOptions": {"inference": {"reasoning_effort": 0}}
+            "providerOptions": {"inference": {"reasoning_effort": "none"}}
         }
     serving["serving_config_sha256"] = digest(serving["config"])
     report["serving_config_sha256"] = serving["serving_config_sha256"]
@@ -682,6 +1000,18 @@ def test_selection_allows_candidate_specific_endpoints_and_model_artifacts(relea
     assert lock(release_files)["winner"]["candidate_id"] == "high-score"
 
 
+def test_rejects_boolean_nll_in_selection_and_final(release_files):
+    root, _, _ = release_files
+    for name in ("low-score", "high-score"):
+        nll_path = root / name / "nll.json"
+        data = json.loads(nll_path.read_text())
+        data.pop("artifact_sha256")
+        data["nll"] = True
+        write(nll_path, seal(data))
+    with pytest.raises(ValueError, match="no passing candidates"):
+        lock(release_files)
+
+
 @pytest.mark.parametrize(
     "field,value",
     [
@@ -690,6 +1020,7 @@ def test_selection_allows_candidate_specific_endpoints_and_model_artifacts(relea
         ("min_category_score", 0.74),
         ("min_final_score", True),
         ("max_critical_failures", 1),
+        ("max_critical_failures", False),
     ],
 )
 def test_weakened_or_invalid_policy_is_rejected(release_files, field, value):

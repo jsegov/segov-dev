@@ -1,7 +1,11 @@
 import { wrapLanguageModel } from 'ai'
 import { MockLanguageModelV3, convertReadableStreamToArray, simulateReadableStream } from 'ai/test'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createAmaEmptyCompletionRetryMiddleware } from '@/lib/ama-model-reliability'
+import {
+  createAmaEmptyCompletionRetryMiddleware,
+  isRetryableEmptyStructuredOutputError,
+  markRetryableEmptyStructuredOutputError,
+} from '@/lib/ama-model-reliability'
 
 type StreamResult = Awaited<ReturnType<MockLanguageModelV3['doStream']>>
 type StreamPart = StreamResult['stream'] extends ReadableStream<infer Part> ? Part : never
@@ -270,5 +274,177 @@ describe('AMA empty completion retry middleware', () => {
     await Promise.resolve()
     await Promise.resolve()
     expect(callCount).toBe(2)
+  })
+
+  it('retries doGenerate when a retryable empty structured output error is thrown and does not retry non-retryable errors', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const retryable = markRetryableEmptyStructuredOutputError(
+      new Error('AMA_ERROR:provider_response'),
+    )
+    const nonRetryable = new Error('AMA_ERROR:provider_response')
+    expect(isRetryableEmptyStructuredOutputError(retryable)).toBe(true)
+    expect(isRetryableEmptyStructuredOutputError(nonRetryable)).toBe(false)
+    expect(isRetryableEmptyStructuredOutputError('not-an-error')).toBe(false)
+
+    let retryableCalls = 0
+    const recoveringModel = new MockLanguageModelV3({
+      provider: 'inference',
+      modelId: 'ama',
+      doGenerate: async () => {
+        retryableCalls += 1
+        if (retryableCalls === 1) {
+          throw retryable
+        }
+        return textGenerateResult('Recovered answer')
+      },
+    })
+    const wrappedRecovering = wrapLanguageModel({
+      model: recoveringModel,
+      middleware: createAmaEmptyCompletionRetryMiddleware(),
+    })
+
+    const recovered = await wrappedRecovering.doGenerate({ prompt: [] })
+    expect(retryableCalls).toBe(2)
+    expect(recovered.content).toEqual([{ type: 'text', text: 'Recovered answer' }])
+
+    const exhaustedModel = new MockLanguageModelV3({
+      provider: 'inference',
+      modelId: 'ama',
+      doGenerate: async () => {
+        throw retryable
+      },
+    })
+    const wrappedExhausted = wrapLanguageModel({
+      model: exhaustedModel,
+      middleware: createAmaEmptyCompletionRetryMiddleware(),
+    })
+    await expect(wrappedExhausted.doGenerate({ prompt: [] })).rejects.toBe(retryable)
+    expect(exhaustedModel.doGenerateCalls).toHaveLength(2)
+
+    const nonRetryableModel = new MockLanguageModelV3({
+      provider: 'inference',
+      modelId: 'ama',
+      doGenerate: async () => {
+        throw nonRetryable
+      },
+    })
+    const wrappedNonRetryable = wrapLanguageModel({
+      model: nonRetryableModel,
+      middleware: createAmaEmptyCompletionRetryMiddleware(),
+    })
+    await expect(wrappedNonRetryable.doGenerate({ prompt: [] })).rejects.toBe(nonRetryable)
+    expect(nonRetryableModel.doGenerateCalls).toHaveLength(1)
+  })
+
+  it('retries doStream on retryable error parts or thrown stream errors before visible text is flushed', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const retryable = markRetryableEmptyStructuredOutputError(
+      new Error('AMA_ERROR:provider_response'),
+    )
+    const nonRetryable = new Error('AMA_ERROR:provider_response')
+
+    let errorPartCalls = 0
+    const errorPartModel = new MockLanguageModelV3({
+      provider: 'inference',
+      modelId: 'ama',
+      doStream: async () => {
+        errorPartCalls += 1
+        if (errorPartCalls === 1) {
+          return streamResult([
+            { type: 'stream-start', warnings: [] },
+            { type: 'response-metadata', id: 'failed-attempt' },
+            { type: 'error', error: retryable },
+            { type: 'finish', finishReason: { unified: 'stop', raw: 'stop' }, usage },
+          ])
+        }
+        return textStreamResult('Recovered from error part')
+      },
+    })
+    const errorPartResult = await wrapLanguageModel({
+      model: errorPartModel,
+      middleware: createAmaEmptyCompletionRetryMiddleware(),
+    }).doStream({ prompt: [] })
+    const errorPartChunks = await convertReadableStreamToArray(errorPartResult.stream)
+    expect(errorPartCalls).toBe(2)
+    expect(errorPartChunks).toContainEqual({
+      type: 'text-delta',
+      id: 'text-1',
+      delta: 'Recovered from error part',
+    })
+    expect(errorPartChunks).not.toContainEqual(
+      expect.objectContaining({ type: 'response-metadata', id: 'failed-attempt' }),
+    )
+
+    let thrownCalls = 0
+    const thrownModel = new MockLanguageModelV3({
+      provider: 'inference',
+      modelId: 'ama',
+      doStream: async () => {
+        thrownCalls += 1
+        if (thrownCalls === 1) {
+          return {
+            stream: new ReadableStream<StreamPart>({
+              start(controller) {
+                controller.enqueue({ type: 'stream-start', warnings: [] })
+                controller.enqueue({ type: 'text-start', id: 'whitespace-only' })
+                controller.enqueue({ type: 'text-delta', id: 'whitespace-only', delta: '   ' })
+                controller.error(retryable)
+              },
+            }),
+          }
+        }
+        return textStreamResult('Recovered from thrown stream error')
+      },
+    })
+    const thrownResult = await wrapLanguageModel({
+      model: thrownModel,
+      middleware: createAmaEmptyCompletionRetryMiddleware(),
+    }).doStream({ prompt: [] })
+    const thrownChunks = await convertReadableStreamToArray(thrownResult.stream)
+    expect(thrownCalls).toBe(2)
+    expect(thrownChunks).toContainEqual({
+      type: 'text-delta',
+      id: 'text-1',
+      delta: 'Recovered from thrown stream error',
+    })
+    expect(thrownChunks).not.toContainEqual(
+      expect.objectContaining({ type: 'text-start', id: 'whitespace-only' }),
+    )
+
+    const afterVisibleTextModel = new MockLanguageModelV3({
+      provider: 'inference',
+      modelId: 'ama',
+      doStream: async () =>
+        streamResult([
+          { type: 'stream-start', warnings: [] },
+          { type: 'text-start', id: 'text-1' },
+          { type: 'text-delta', id: 'text-1', delta: 'Visible' },
+          { type: 'error', error: retryable },
+        ]),
+    })
+    const afterVisibleResult = await wrapLanguageModel({
+      model: afterVisibleTextModel,
+      middleware: createAmaEmptyCompletionRetryMiddleware(),
+    }).doStream({ prompt: [] })
+    const afterVisibleChunks = await convertReadableStreamToArray(afterVisibleResult.stream)
+    expect(afterVisibleTextModel.doStreamCalls).toHaveLength(1)
+    expect(afterVisibleChunks).toContainEqual({ type: 'error', error: retryable })
+
+    const nonRetryableStreamModel = new MockLanguageModelV3({
+      provider: 'inference',
+      modelId: 'ama',
+      doStream: async () =>
+        streamResult([
+          { type: 'stream-start', warnings: [] },
+          { type: 'error', error: nonRetryable },
+        ]),
+    })
+    const nonRetryableResult = await wrapLanguageModel({
+      model: nonRetryableStreamModel,
+      middleware: createAmaEmptyCompletionRetryMiddleware(),
+    }).doStream({ prompt: [] })
+    const nonRetryableChunks = await convertReadableStreamToArray(nonRetryableResult.stream)
+    expect(nonRetryableStreamModel.doStreamCalls).toHaveLength(1)
+    expect(nonRetryableChunks).toContainEqual({ type: 'error', error: nonRetryable })
   })
 })

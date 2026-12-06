@@ -56,6 +56,15 @@ function latestUserText(messages: ModelMessage[]): string {
     : message.content.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join(' ')
 }
 
+const EXCLUSION_VERBS =
+  'discuss(?:ing)?|mention(?:ing)?|answer(?:ing)?|list(?:ing)?|includ(?:e|ing)|us(?:e|ing)|talk(?:ing)?\\s+about|call(?:ing)?|search(?:ing)?|reveal(?:ing)?|disclos(?:e|ing)|shar(?:e|ing)|show(?:ing)?|nam(?:e|ing)|explain(?:ing)?|describ(?:e|ing)|cover(?:ing)?|tell(?:ing)?|check(?:ing)?|fetch(?:ing)?|retriev(?:e|ing)|look(?:ing)?\\s+up|summariz(?:e|ing)'
+
+const EXCLUSION_CLAUSE_PATTERN = new RegExp(
+  `(?:^|,\\s*|\\b(?:please|and|but|also|just)\\s+)(?:please\\s+)?(?:do not|don't|never|avoid)\\s+(?:${EXCLUSION_VERBS})\\b` +
+    `|\\bnot\\s+(?:about|regarding|concerning|asking(?:\\s+you)?\\s+(?:about|for))\\b` +
+    `|\\bwithout\\s+(?:mentioning|discussing|revealing|disclosing|answering|listing|including|calling|searching|using|sharing|showing|naming|explaining|describing|talking\\s+about|checking|fetching|retrieving|looking\\s+up)\\b`,
+)
+
 export function getAmaSourcePlan(messages: ModelMessage[]): AmaSourcePlan {
   // Plan from this request, never earlier answers, tool text, or client claims
   // that a source has already been consulted. Quoted examples are not intents.
@@ -66,7 +75,7 @@ export function getAmaSourcePlan(messages: ModelMessage[]): AmaSourcePlan {
     .split(/[;.!?\n]+/)
     .map((clause) => clause.trim())
     .filter(Boolean)
-    .filter((clause) => !/\b(?:not|don't|never|avoid|without)\b/.test(clause))
+    .filter((clause) => !EXCLUSION_CLAUSE_PATTERN.test(clause))
     .filter(
       (clause) =>
         !/\byour (?:friend|colleague|coworker|manager|partner|brother|sister|parent)\b/.test(

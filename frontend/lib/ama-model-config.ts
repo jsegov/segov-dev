@@ -4,10 +4,10 @@ import type { LanguageModel } from 'ai'
 export const DEFAULT_AMA_CHAT_MODEL = 'openai/gpt-5-mini'
 
 /**
- * providerOptions key for the OpenAI-compatible inference path. Unknown fields
- * under this key are passed through verbatim into the request body by
- * `@ai-sdk/openai-compatible`, which is how `reasoning_effort` reaches the
- * endpoint.
+ * providerOptions key for the OpenAI-compatible inference path.
+ * `@ai-sdk/openai-compatible` overwrites `reasoning_effort` with `undefined`
+ * because its schema only parses camelCase `reasoningEffort`, so
+ * `resolveAmaLanguageModel` forwards `reasoning_effort` in `transformRequestBody`.
  */
 export const AMA_INFERENCE_PROVIDER_NAME = 'inference'
 
@@ -297,26 +297,34 @@ export function resolveAmaLanguageModel(
     name: AMA_INFERENCE_PROVIDER_NAME,
     baseURL: config.inference.baseURL,
     apiKey,
+    includeUsage: true,
     supportsStructuredOutputs: true,
     headers: parseAmaInferenceHeaders(process.env.AMA_INFERENCE_HEADERS, 'AMA_INFERENCE_HEADERS'),
     // SDK execution eligibility remains empty. Retain the inference model's
     // declaration context while explicitly disabling calls; removing that
     // context changes the serving template after a successful retrieval.
-    transformRequestBody: (body) =>
-      !Array.isArray(body.tools) || body.tools.length === 0
-        ? {
-            ...body,
-            tool_choice: 'none',
-            ...(answerTools
-              ? {
-                  tools: answerTools.map(({ name, description, inputSchema }) => ({
-                    type: 'function',
-                    function: { name, description, parameters: inputSchema },
-                  })),
-                }
-              : {}),
-          }
-        : body,
+    transformRequestBody: (body) => {
+      const nextBody =
+        !Array.isArray(body.tools) || body.tools.length === 0
+          ? {
+              ...body,
+              tool_choice: 'none',
+              ...(answerTools
+                ? {
+                    tools: answerTools.map(({ name, description, inputSchema }) => ({
+                      type: 'function',
+                      function: { name, description, parameters: inputSchema },
+                    })),
+                  }
+                : {}),
+            }
+          : body
+      const reasoningEffort =
+        config.providerOptions?.[AMA_INFERENCE_PROVIDER_NAME]?.reasoning_effort
+      return reasoningEffort !== undefined
+        ? { ...nextBody, reasoning_effort: reasoningEffort }
+        : nextBody
+    },
   })
 
   return provider(config.model)

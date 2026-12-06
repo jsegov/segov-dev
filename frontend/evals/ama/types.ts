@@ -153,10 +153,13 @@ export interface AmaEvalRunMetadata {
   selectionDatasetSha256: string
   finalDatasetSha256: string
   fixtureSha256: string
+  selectionFixtureSha256: string
+  finalFixtureSha256: string
   scorerSha256: string
   promptSha256: string
   callSettings: Record<string, unknown>
   sdkVersion: string
+  openaiCompatibleSdkVersion: string
   transportSha256: string
   modelConfigSha256: string
   promptManifestSha256: string

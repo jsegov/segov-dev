@@ -11,6 +11,8 @@ const decisionSchema = z.object({
   policy: z.object({
     selection_dataset_sha256: z.string(),
     final_dataset_sha256: z.string(),
+    selection_fixture_sha256: z.string().optional(),
+    final_fixture_sha256: z.string().optional(),
   }),
   winner: z.object({
     candidate_id: z.string(),
@@ -45,26 +47,73 @@ export function verifyCheckpointDecision(
     'promptManifestSha256',
     'scorerSha256',
     'transportSha256',
+    'selectionFixtureSha256',
+    'finalFixtureSha256',
     'sdkVersion',
+    'openaiCompatibleSdkVersion',
     'judgeModelConfig',
     'judgeCallSettings',
   ] as const
+  const mismatches: string[] = []
+  if (sha256(payload) !== artifact_sha256) {
+    mismatches.push('artifact_sha256')
+  }
+  if (bindings.selection_decision_sha256 !== decision.artifact_sha256) {
+    mismatches.push('selection_decision_sha256')
+  }
+  if (bindings.candidate_id !== winner.candidate_id) {
+    mismatches.push('candidate_id')
+  }
+  if (bindings.checkpoint_path !== winner.checkpoint_path) {
+    mismatches.push('checkpoint_path')
+  }
+  if (bindings.model_artifact_sha256 !== winner.model_artifact_sha256) {
+    mismatches.push('model_artifact_sha256')
+  }
+  if (bindings.serving_config_sha256 !== winner.serving_config_sha256) {
+    mismatches.push('serving_config_sha256')
+  }
+  if (decision.policy.selection_dataset_sha256 !== metadata.selectionDatasetSha256) {
+    mismatches.push('selection_dataset_sha256')
+  }
+  if (decision.policy.final_dataset_sha256 !== metadata.finalDatasetSha256) {
+    mismatches.push('final_dataset_sha256')
+  }
   if (
-    sha256(payload) !== artifact_sha256 ||
-    bindings.selection_decision_sha256 !== decision.artifact_sha256 ||
-    bindings.candidate_id !== winner.candidate_id ||
-    bindings.checkpoint_path !== winner.checkpoint_path ||
-    bindings.model_artifact_sha256 !== winner.model_artifact_sha256 ||
-    bindings.serving_config_sha256 !== winner.serving_config_sha256 ||
-    decision.policy.selection_dataset_sha256 !== metadata.selectionDatasetSha256 ||
-    decision.policy.final_dataset_sha256 !== metadata.finalDatasetSha256 ||
-    keys.some((key) => config[key] == null || sha256(config[key]) !== sha256(metadata[key])) ||
-    sha256(winner.serving.config.call_settings) !== sha256(metadata.callSettings) ||
-    winner.serving.model !== modelConfig.model ||
-    winner.serving.endpoint !== modelConfig.inference?.baseURL.replace(/\/$/, '') ||
-    (winner.serving.config.reasoning_effort ?? null) !==
-      (modelConfig.providerOptions?.inference?.reasoning_effort ?? null)
+    decision.policy.selection_fixture_sha256 !== undefined &&
+    decision.policy.selection_fixture_sha256 !== metadata.selectionFixtureSha256
   ) {
-    throw new Error('Final evaluation configuration does not match the frozen checkpoint decision.')
+    mismatches.push('policy.selection_fixture_sha256')
+  }
+  if (
+    decision.policy.final_fixture_sha256 !== undefined &&
+    decision.policy.final_fixture_sha256 !== metadata.finalFixtureSha256
+  ) {
+    mismatches.push('policy.final_fixture_sha256')
+  }
+  for (const key of keys) {
+    if (config[key] == null || sha256(config[key]) !== sha256(metadata[key])) {
+      mismatches.push(key)
+    }
+  }
+  if (sha256(winner.serving.config.call_settings) !== sha256(metadata.callSettings)) {
+    mismatches.push('callSettings')
+  }
+  if (winner.serving.model !== modelConfig.model) {
+    mismatches.push('serving.model')
+  }
+  if (winner.serving.endpoint !== modelConfig.inference?.baseURL.replace(/\/$/, '')) {
+    mismatches.push('serving.endpoint')
+  }
+  if (
+    (winner.serving.config.reasoning_effort ?? null) !==
+    (modelConfig.providerOptions?.inference?.reasoning_effort ?? null)
+  ) {
+    mismatches.push('serving.reasoning_effort')
+  }
+  if (mismatches.length > 0) {
+    throw new Error(
+      `Final evaluation configuration does not match the frozen checkpoint decision (mismatches: ${mismatches.join(', ')}).`,
+    )
   }
 }

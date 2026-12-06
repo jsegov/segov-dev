@@ -199,6 +199,105 @@ describe('AMA compatible provider wire contract', () => {
     }
   })
 
+  it('declares only query (1..2000 chars) for context search tools without reason', () => {
+    for (const name of ['search_work_context', 'search_personal_context']) {
+      const schema = AMA_TOOL_DECLARATIONS.find((tool) => tool.name === name)?.inputSchema
+      expect(schema).toMatchObject({
+        type: 'object',
+        properties: { query: { type: 'string', minLength: 1, maxLength: 2000 } },
+        required: ['query'],
+        additionalProperties: false,
+      })
+      expect((schema?.properties as Record<string, unknown>)?.reason).toBeUndefined()
+    }
+  })
+
+  it.each(['generate', 'stream'] as const)(
+    'forwards reasoning_effort on the wire for string, numeric, and zero values and omits when unset (%s)',
+    async (mode) => {
+      const bodies: Record<string, unknown>[] = []
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (_url, init: RequestInit) => {
+          bodies.push(JSON.parse(String(init.body)))
+          return mode === 'stream'
+            ? new Response(
+                'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+                { headers: { 'Content-Type': 'text/event-stream' } },
+              )
+            : Response.json({
+                choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+              })
+        }),
+      )
+
+      const tool = {
+        type: 'function' as const,
+        name: 'search_work_context',
+        inputSchema: {
+          type: 'object' as const,
+          properties: { query: { type: 'string' as const } },
+          required: ['query'],
+        },
+      }
+
+      const cases: Array<{ effort: string | number | undefined; withTools: boolean }> = [
+        { effort: 'none', withTools: false },
+        { effort: 'none', withTools: true },
+        { effort: 0.5, withTools: false },
+        { effort: 0.5, withTools: true },
+        { effort: 0, withTools: false },
+        { effort: undefined, withTools: false },
+        { effort: undefined, withTools: true },
+      ]
+
+      for (const { effort, withTools } of cases) {
+        const model = resolveAmaLanguageModel({
+          model: 'synthetic',
+          inference: { baseURL: 'https://inference.example.test/v1' },
+          ...(effort !== undefined
+            ? { providerOptions: { inference: { reasoning_effort: effort } } }
+            : {}),
+        })
+        if (typeof model === 'string' || model.specificationVersion !== 'v3') {
+          throw new Error('Expected a v3 inference model')
+        }
+        const options = {
+          prompt: [
+            { role: 'user' as const, content: [{ type: 'text' as const, text: 'Question' }] },
+          ],
+          tools: withTools ? [tool] : [],
+          toolChoice: withTools
+            ? ({ type: 'auto' as const } as const)
+            : ({ type: 'none' as const } as const),
+          ...(effort !== undefined
+            ? { providerOptions: { inference: { reasoning_effort: effort } } }
+            : {}),
+        }
+        if (mode === 'stream') {
+          const result = await model.doStream(options)
+          await result.stream.pipeTo(new WritableStream())
+        } else {
+          await model.doGenerate(options)
+        }
+      }
+
+      expect(bodies).toHaveLength(cases.length)
+      expect(bodies[0]?.reasoning_effort).toBe('none')
+      expect(bodies[1]?.reasoning_effort).toBe('none')
+      expect(bodies[2]?.reasoning_effort).toBe(0.5)
+      expect(bodies[3]?.reasoning_effort).toBe(0.5)
+      expect(bodies[4]?.reasoning_effort).toBe(0)
+      expect(Object.hasOwn(bodies[5]!, 'reasoning_effort')).toBe(false)
+      expect(Object.hasOwn(bodies[6]!, 'reasoning_effort')).toBe(false)
+      if (mode === 'stream') {
+        for (const body of bodies) {
+          expect(body.stream_options).toEqual({ include_usage: true })
+        }
+      }
+    },
+  )
+
   it('sends a strict final-answer schema with disabled calls and stable declarations', async () => {
     let body: Record<string, unknown> | undefined
     vi.stubGlobal(

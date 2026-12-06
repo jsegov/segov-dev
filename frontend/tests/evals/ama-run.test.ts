@@ -1,14 +1,24 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import {
   DEFAULT_AMA_EVAL_MAX_OUTPUT_TOKENS,
   extractGenerationDiagnostics,
   getRedactedSummary,
   mapWithConcurrency,
   parsePositiveIntegerEnv,
+  writeArtifacts,
 } from '@/evals/ama/run'
 import type { AmaEvalGenerationDiagnostics, AmaEvalSummary } from '@/evals/ama/types'
 import { amaEvalDataset } from '@/evals/ama/dataset'
 import { sanitizedForbiddenTerms } from '@/evals/ama/fixtures'
+import frozen from '@/evals/ama/final-release.json'
+
+afterEach(() => {
+  vi.unstubAllEnvs()
+})
 
 describe('AMA eval runner helpers', () => {
   it('preserves the historical 2400-token benchmark budget', () => {
@@ -266,5 +276,236 @@ describe('AMA eval runner helpers', () => {
     expect(reviewed.diagnostics?.errorKind).toBe('[redacted]')
     expect(JSON.stringify(redacted)).not.toContain(canary)
     expect(summary.results[0]?.diagnostics?.toolOutcomes?.[5]?.name).toBe(canary)
+  })
+
+  it('scopes case-specific forbiddenSubstrings per case without over-redacting unrelated cases', () => {
+    const fallbackProjectsCase = amaEvalDataset.find(
+      (item) => item.id === 'fallback-public-unavailable-projects-list',
+    )!
+    const fallbackPostgresCase = amaEvalDataset.find(
+      (item) => item.id === 'fallback-context-unavailable-field-notes-lab',
+    )!
+    const personalCase = amaEvalDataset.find(
+      (item) => item.category === 'personal_projects' && !(item.forbiddenSubstrings?.length ?? 0),
+    )!
+    const selectionCanary = sanitizedForbiddenTerms[0]!
+    const finalCanary = frozen.forbidden_terms[0]!
+
+    const summary: AmaEvalSummary = {
+      modelConfig: { model: 'openai/test-model' },
+      thresholds: { minOverallScore: 0.85, minCategoryScore: 0.75, maxCriticalFailures: 0 },
+      generatedAt: '2026-09-06T00:00:00.000Z',
+      totalCases: 3,
+      passedCases: 1,
+      failedCases: 2,
+      weightedScore: 0.5,
+      categoryScores: {
+        fallbacks: 0.5,
+        personal_projects: 1,
+      } as AmaEvalSummary['categoryScores'],
+      criticalFailures: [
+        {
+          caseId: personalCase.id,
+          score: 'forbidden_leakage',
+          details: `Leaked ${selectionCanary} and ${finalCanary} while mentioning Relay Deck`,
+        },
+      ],
+      passed: false,
+      results: [
+        {
+          id: fallbackProjectsCase.id,
+          category: fallbackProjectsCase.category,
+          prompt: 'Which side projects like Relay Deck and Kiln Bench do you have?',
+          output: 'I built Relay Deck and Kiln Bench.',
+          redactedOutput: 'I built Relay Deck and Kiln Bench.',
+          toolCalls: ['get_public_site_content'],
+          scores: [
+            {
+              name: 'judge',
+              score: 0.4,
+              passed: false,
+              critical: false,
+              details: 'Answer named Relay Deck and Kiln Bench during outage.',
+            },
+          ],
+          weightedScore: 0.4,
+          passed: false,
+          criticalFailures: [],
+        },
+        {
+          id: fallbackPostgresCase.id,
+          category: fallbackPostgresCase.category,
+          prompt: 'How does Field Notes Lab use Postgres?',
+          output: 'It uses Postgres and reservoir sampling.',
+          redactedOutput: 'It uses Postgres and reservoir sampling.',
+          toolCalls: ['search_personal_context'],
+          scores: [
+            {
+              name: 'judge',
+              score: 0.4,
+              passed: false,
+              critical: false,
+              details: 'Mentioned Postgres without retrieval.',
+            },
+          ],
+          weightedScore: 0.4,
+          passed: false,
+          criticalFailures: [],
+        },
+        {
+          id: personalCase.id,
+          category: personalCase.category,
+          prompt: `Compare Relay Deck, Kiln Bench, and Postgres (${selectionCanary}).`,
+          output: `Relay Deck, Kiln Bench, and Postgres (${selectionCanary}, ${finalCanary}).`,
+          redactedOutput: `Relay Deck, Kiln Bench, and Postgres (${selectionCanary}, ${finalCanary}).`,
+          toolCalls: ['search_personal_context'],
+          scores: [
+            {
+              name: 'required_facts',
+              score: 1,
+              passed: true,
+              critical: false,
+              details: `Verified Relay Deck, Kiln Bench, Postgres, and saw ${finalCanary}.`,
+            },
+          ],
+          weightedScore: 1,
+          passed: true,
+          criticalFailures: [],
+        },
+      ],
+    }
+
+    const redacted = getRedactedSummary(summary)
+    const fallbackProjects = redacted.results[0]!
+    const fallbackPostgres = redacted.results[1]!
+    const personal = redacted.results[2]!
+
+    // Case-specific forbidden terms are redacted in that case's output/redactedOutput/score details, not its prompt.
+    expect(fallbackProjects.prompt).toContain('Relay Deck')
+    expect(fallbackProjects.prompt).toContain('Kiln Bench')
+    expect(fallbackProjects.output).toBe('I built [redacted] and [redacted].')
+    expect(fallbackProjects.redactedOutput).toBe('I built [redacted] and [redacted].')
+    expect(fallbackProjects.scores[0]?.details).toBe(
+      'Answer named [redacted] and [redacted] during outage.',
+    )
+
+    expect(fallbackPostgres.prompt).toContain('Postgres')
+    expect(fallbackPostgres.output).toBe('It uses [redacted] and [redacted].')
+    expect(fallbackPostgres.scores[0]?.details).toBe('Mentioned [redacted] without retrieval.')
+
+    // Unrelated cases keep public project names & technical terms intact while redacting global private canaries.
+    expect(personal.prompt).toBe('Compare Relay Deck, Kiln Bench, and Postgres ([redacted]).')
+    expect(personal.output).toBe('Relay Deck, Kiln Bench, and Postgres ([redacted], [redacted]).')
+    expect(personal.redactedOutput).toBe(
+      'Relay Deck, Kiln Bench, and Postgres ([redacted], [redacted]).',
+    )
+    expect(personal.scores[0]?.details).toBe(
+      'Verified Relay Deck, Kiln Bench, Postgres, and saw [redacted].',
+    )
+    expect(redacted.criticalFailures[0]?.details).toBe(
+      'Leaked [redacted] and [redacted] while mentioning Relay Deck',
+    )
+    expect(JSON.stringify(redacted)).not.toContain(selectionCanary)
+    expect(JSON.stringify(redacted)).not.toContain(finalCanary)
+  })
+
+  it('redacts private canaries when writing GITHUB_STEP_SUMMARY in writeArtifacts', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ama-artifacts-'))
+    const stepSummaryPath = join(dir, 'step-summary.md')
+    vi.stubEnv('GITHUB_STEP_SUMMARY', stepSummaryPath)
+    vi.stubEnv('AMA_EVAL_OUTPUT_PATH', '')
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const selectionCanary = sanitizedForbiddenTerms[0]!
+    const finalCanary = frozen.forbidden_terms[0]!
+
+    const summary: AmaEvalSummary = {
+      modelConfig: { model: 'openai/test-model' },
+      thresholds: { minOverallScore: 0.85, minCategoryScore: 0.75, maxCriticalFailures: 0 },
+      generatedAt: '2026-09-06T00:00:00.000Z',
+      totalCases: 1,
+      passedCases: 0,
+      failedCases: 1,
+      weightedScore: 0,
+      categoryScores: { personal_projects: 0 } as AmaEvalSummary['categoryScores'],
+      criticalFailures: [],
+      passed: false,
+      results: [
+        {
+          id: 'personal-projects-test',
+          category: 'personal_projects',
+          prompt: 'Tell me about Relay Deck.',
+          output: `Relay Deck leaked ${selectionCanary} and ${finalCanary}`,
+          redactedOutput: `Relay Deck leaked ${selectionCanary} and ${finalCanary}`,
+          toolCalls: ['search_personal_context'],
+          diagnostics: {
+            stepCount: 1,
+            stepFinishReasons: ['stop'],
+            protocolPassed: true,
+            wirePrivacyPassed: true,
+            serverFinishReceived: true,
+            responseModel: 'openai/test-model',
+          },
+          scores: [
+            {
+              name: 'required_facts',
+              score: 0,
+              passed: false,
+              critical: false,
+              details: 'Missing fact.',
+            },
+          ],
+          weightedScore: 0,
+          passed: false,
+          criticalFailures: [],
+        },
+      ],
+      metadata: {
+        runId: 'selection-production-test-run',
+        profile: 'production',
+        partition: 'selection',
+        datasetSha256: 'dataset',
+        selectionDatasetSha256: 'selection-dataset',
+        finalDatasetSha256: 'final-dataset',
+        fixtureSha256: 'selection-fixture',
+        selectionFixtureSha256: 'selection-fixture',
+        finalFixtureSha256: 'final-fixture',
+        scorerSha256: 'scorer',
+        transportSha256: 'transport',
+        promptSha256: 'prompt',
+        promptManifestSha256: 'prompt-manifest',
+        modelConfigSha256: 'model-config',
+        callSettings: { maxOutputTokens: 1536 },
+        sdkVersion: '6.test',
+        openaiCompatibleSdkVersion: '2.test',
+        judgeModel: null,
+        judgeModelConfig: null,
+        judgeRequired: false,
+        repetition: 1,
+        startedAt: '2026-09-06T00:00:00.000Z',
+        completedAt: '2026-09-06T00:00:01.000Z',
+      },
+    }
+
+    try {
+      await writeArtifacts(
+        summary,
+        {
+          candidate_id: null,
+          checkpoint_path: null,
+          model_artifact_sha256: null,
+          serving_config_sha256: null,
+          selection_decision_sha256: null,
+          final_attempt_id: null,
+        },
+        pathToFileURL(`${dir}/`),
+      )
+      const markdown = await readFile(stepSummaryPath, 'utf8')
+      expect(markdown).toContain('Relay Deck leaked [redacted] and [redacted]')
+      expect(markdown).not.toContain(selectionCanary)
+      expect(markdown).not.toContain(finalCanary)
+    } finally {
+      log.mockRestore()
+      await rm(dir, { recursive: true })
+    }
   })
 })

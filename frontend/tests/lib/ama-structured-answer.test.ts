@@ -366,4 +366,127 @@ describe('AMA structured terminal answer', () => {
       })
     }
   })
+
+  it.each(['{"answer":""}', '{"answer":"   "}'])(
+    'retries empty structured answer %s once when wrapped by reliability middleware',
+    async (emptyJson) => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      let generateCalls = 0
+      let streamCalls = 0
+      const recoveredJson = '{"answer":"Recovered structured answer"}'
+      const model = new MockLanguageModelV3({
+        doGenerate: async () => generated(++generateCalls === 1 ? emptyJson : recoveredJson),
+        doStream: async () =>
+          streamResult(textChunks((++streamCalls === 1 ? emptyJson : recoveredJson).split(''))),
+      })
+      const answerModel = withAmaInferenceReliability(withAmaStructuredAnswer(model)) as Model
+
+      const generation = await answerModel.doGenerate(request)
+      expect(generation.content[0]).toMatchObject({
+        type: 'text',
+        text: 'Recovered structured answer',
+      })
+      expect(model.doGenerateCalls).toHaveLength(2)
+
+      const { stream } = await answerModel.doStream(request)
+      const parts = await convertReadableStreamToArray(stream)
+      expect(textOf(parts)).toBe('Recovered structured answer')
+      expect(parts.filter((part) => part.type === 'text-start')).toHaveLength(1)
+      expect(model.doStreamCalls).toHaveLength(2)
+    },
+  )
+
+  it('retries raw empty completion when reliability middleware wraps structured answers', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    let generateCalls = 0
+    let streamCalls = 0
+    const rawJson = '{"answer":"Recovered after raw empty"}'
+    const model = new MockLanguageModelV3({
+      doGenerate: async () =>
+        ++generateCalls === 1 ? { ...generated(''), content: [] } : generated(rawJson),
+      doStream: async () => streamResult(++streamCalls === 1 ? [finish] : textChunks([rawJson])),
+    })
+    const answerModel = withAmaInferenceReliability(withAmaStructuredAnswer(model)) as Model
+
+    const generation = await answerModel.doGenerate(request)
+    expect(generation.content[0]).toMatchObject({
+      type: 'text',
+      text: 'Recovered after raw empty',
+    })
+    const { stream } = await answerModel.doStream(request)
+    const parts = await convertReadableStreamToArray(stream)
+    expect(textOf(parts)).toBe('Recovered after raw empty')
+    expect(model.doGenerateCalls).toHaveLength(2)
+    expect(model.doStreamCalls).toHaveLength(2)
+  })
+
+  it.each([
+    'not JSON',
+    '{"answer":"Unfinished',
+    '{"answer":42}',
+    '{"answer":"Visible","extra":"forbidden"}',
+  ])('does not retry malformed or truncated structured answer (%#)', async (badJson) => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const model = new MockLanguageModelV3({
+      doGenerate: async () => generated(badJson),
+      doStream: async () => streamResult(textChunks([badJson])),
+    })
+    const answerModel = withAmaInferenceReliability(withAmaStructuredAnswer(model)) as Model
+
+    await expect(answerModel.doGenerate(request)).rejects.toMatchObject({
+      name: 'AmaStructuredAnswerError',
+      message: 'AMA_ERROR:provider_response',
+    })
+    const { stream } = await answerModel.doStream(request)
+    const { error } = await collectFailure(stream)
+    expect(error).toMatchObject({
+      name: 'AmaStructuredAnswerError',
+      message: 'AMA_ERROR:provider_response',
+    })
+    expect(model.doGenerateCalls).toHaveLength(1)
+    expect(model.doStreamCalls).toHaveLength(1)
+  })
+
+  it('does not retry a truncated empty structured answer or an error after partial visible text', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const lengthFinish: Extract<StreamPart, { type: 'finish' }> = {
+      ...finish,
+      finishReason: { unified: 'length', raw: 'max_tokens' },
+    }
+    const truncatedModel = new MockLanguageModelV3({
+      doGenerate: async () => ({
+        ...generated('{"answer":""}'),
+        finishReason: lengthFinish.finishReason,
+      }),
+      doStream: async () => {
+        const chunks = textChunks(['{"answer":""}'])
+        chunks[chunks.length - 1] = lengthFinish
+        return streamResult(chunks)
+      },
+    })
+    const wrappedTruncated = withAmaInferenceReliability(
+      withAmaStructuredAnswer(truncatedModel),
+    ) as Model
+    await expect(wrappedTruncated.doGenerate(request)).rejects.toMatchObject({
+      name: 'AmaStructuredAnswerError',
+    })
+    const truncatedStream = await wrappedTruncated.doStream(request)
+    const { error: truncatedError } = await collectFailure(truncatedStream.stream)
+    expect(truncatedError).toMatchObject({ name: 'AmaStructuredAnswerError' })
+    expect(truncatedModel.doGenerateCalls).toHaveLength(1)
+    expect(truncatedModel.doStreamCalls).toHaveLength(1)
+
+    const revisionModel = new MockLanguageModelV3({
+      doStream: async () =>
+        streamResult(textChunks(['{"answer":"Partial"', ',"answer":"Revised"}'])),
+    })
+    const wrappedRevision = withAmaInferenceReliability(
+      withAmaStructuredAnswer(revisionModel),
+    ) as Model
+    const revisionStream = await wrappedRevision.doStream(request)
+    const { parts, error: revisionError } = await collectFailure(revisionStream.stream)
+    expect(textOf(parts)).toBe('Partial')
+    expect(revisionError).toMatchObject({ name: 'AmaStructuredAnswerError' })
+    expect(revisionModel.doStreamCalls).toHaveLength(1)
+  })
 })

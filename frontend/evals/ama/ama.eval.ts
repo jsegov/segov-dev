@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { runAmaEvalSuite } from './run'
+import { runAmaEvalSuite, verifyAmaFinalDecisionOnly } from './run'
 import { runBudgetMatrix, selectSavedBudgetMatrix } from './matrix'
 import { exportTrainingEvalManifests } from './training-manifest'
 
@@ -21,11 +21,18 @@ describe('AMA live evals', () => {
         await exportTrainingEvalManifests()
         return
       }
-      if (command !== 'suite' && command !== 'matrix') {
-        throw new Error('AMA_EVAL_COMMAND must be suite, matrix, select, or export-manifest.')
+      if (command !== 'suite' && command !== 'matrix' && command !== 'verify-decision') {
+        throw new Error(
+          'AMA_EVAL_COMMAND must be suite, matrix, select, export-manifest, or verify-decision.',
+        )
       }
       if (!hasGatewayAuth && !hasInferenceEndpoint) {
-        if (isCiGate || command === 'matrix' || process.env.AMA_EVAL_SUITE === 'final') {
+        if (
+          isCiGate ||
+          command === 'matrix' ||
+          command === 'verify-decision' ||
+          process.env.AMA_EVAL_SUITE === 'final'
+        ) {
           throw new Error(
             'AMA live evals require AI_GATEWAY_API_KEY, VERCEL_OIDC_TOKEN, or AMA_INFERENCE_BASE_URL.',
           )
@@ -35,6 +42,10 @@ describe('AMA live evals', () => {
         return
       }
 
+      if (command === 'verify-decision') {
+        await verifyAmaFinalDecisionOnly()
+        return
+      }
       if (command === 'matrix') {
         const report = await runBudgetMatrix()
         expect(report.passed).toBe(true)
@@ -43,7 +54,10 @@ describe('AMA live evals', () => {
       const summary = await runAmaEvalSuite()
 
       expect(summary.totalCases).toBeGreaterThan(0)
-      if (isCiGate || process.env.AMA_EVAL_SUITE === 'final') {
+      if (
+        (isCiGate || process.env.AMA_EVAL_SUITE === 'final') &&
+        process.env.AMA_EVAL_DEFER_ASSERT !== '1'
+      ) {
         expect(summary.passed).toBe(true)
       }
     },

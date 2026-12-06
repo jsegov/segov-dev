@@ -62,6 +62,17 @@ describe('conservative AMA source plans', () => {
     'What side projects have I built?',
     'Translate "What side projects have you built?" into French.',
     'Do not list your side projects.',
+    "Don't mention your education.",
+    'Never discuss where you went to grad school.',
+    'Avoid listing your side projects.',
+    "Please don't talk about your certifications.",
+    'Not about your education.',
+    "I'm not asking about your education.",
+    "I'm not asking for your resume.",
+    "I'm not asking you about your degrees.",
+    'Without mentioning your education.',
+    'Without calling get_resume for your degrees.',
+    'Without using your resume for your qualifications.',
     'Where was that?',
     'Have I won any awards?',
     'Does your colleague have certifications?',
@@ -73,8 +84,28 @@ describe('conservative AMA source plans', () => {
   it.each([
     ['How did you build your side project?', ['search_personal_context']],
     ['How does your side project work?', ['search_personal_context']],
+    ['How does your side project work without internet?', ['search_personal_context']],
+    ['How does your side project recover when sync does not finish?', ['search_personal_context']],
+    ["How do your side projects work if they don't use a server?", ['search_personal_context']],
+    ['How do you avoid calling the API offline in your side project?', ['search_personal_context']],
+    [
+      'How does your side project work if the cache is not for production?',
+      ['search_personal_context'],
+    ],
     [
       'Do not discuss your education; explain your side project architecture.',
+      ['search_personal_context'],
+    ],
+    [
+      "I'm not asking about your education; explain your side project architecture.",
+      ['search_personal_context'],
+    ],
+    [
+      "I'm not asking for your resume. Describe your professional work architecture.",
+      ['search_work_context'],
+    ],
+    [
+      'Avoid using your resume; explain your side project architecture.',
       ['search_personal_context'],
     ],
     ['Describe your professional work architecture.', ['search_work_context']],
@@ -125,6 +156,9 @@ describe('conservative AMA source plans', () => {
   it.each([
     'What side projects have you built? How do they handle recovery?',
     'What side projects have you built, and explain their architecture?',
+    'List your side projects. How do they work without internet?',
+    'List your side projects. What happens when sync does not finish?',
+    'Do not discuss your education. List your side projects. How do they work without internet?',
   ])('keeps additional inventory details adaptive after public content: %s', (question) => {
     const prompt = messages(question)
     expect(getAmaSourcePlan(prompt)).toMatchObject({

@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 
 import chz
+from tinker_cookbook.renderers import TrainOnWhat
 
 from ama_training.provenance import digest, file_hash, read, seal, verify_dataset, write
 
@@ -40,6 +41,19 @@ def run_preflight(config, output=None):
         or builder.common_config.batch_size < 1
     ):
         raise ValueError("explicit positive batch size and bounded max_length required")
+    if type(config.num_epochs) is not int or config.num_epochs < 1:
+        raise ValueError("num_epochs must be a positive integer")
+    effective_train_on_what = TrainOnWhat(
+        builder.common_config.train_on_what or TrainOnWhat.ALL_ASSISTANT_MESSAGES
+    )
+    if (
+        effective_train_on_what == TrainOnWhat.ALL_ASSISTANT_MESSAGES
+        and not builder.renderer.has_extension_property
+    ):
+        raise ValueError(
+            f"renderer {builder.common_config.renderer_name!r} lacks has_extension_property "
+            "and cannot train with TrainOnWhat.ALL_ASSISTANT_MESSAGES"
+        )
     dataset = verify_dataset(builder.dataset_manifest_path)
     split = read(builder.split_manifest_path, "ama_split")
     evaluation_fingerprints = json.loads(
@@ -71,6 +85,9 @@ def run_preflight(config, output=None):
         target_counts.append(sum(w > 0 for w in actual))
     if any(counts[p] == 0 for p in ("train", "selection", "final")):
         raise ValueError("all three partitions must have examples in the selected construction")
+    batch_size = builder.common_config.batch_size
+    batches_per_epoch = (counts["train"] + batch_size - 1) // batch_size
+    total_steps = batches_per_epoch * config.num_epochs
     resolved = training_config(config)
     artifact = seal(
         {
@@ -101,6 +118,8 @@ def run_preflight(config, output=None):
             },
             "prompt_versions": sorted(prompt_versions),
             "counts": dict(counts),
+            "batches_per_epoch": batches_per_epoch,
+            "total_steps": total_steps,
             "validated_rows": sum(counts.values()),
             "rendered_rows": len(lengths),
             "final_validation": "schema_and_provenance_only",

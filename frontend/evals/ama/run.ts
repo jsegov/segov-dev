@@ -8,6 +8,7 @@ import {
   createAmaModelConfig,
   createAmaInferenceModelConfig,
   DEFAULT_AMA_CHAT_MODEL,
+  parseAmaInferenceHeaders,
   parseAmaModelId,
   parseAmaProviderSlugs,
   parseAmaReasoningEffort,
@@ -174,17 +175,12 @@ export function getGenerateInput(
   }
 }
 
+const EVAL_CASES_BY_ID = new Map(
+  [...amaEvalDataset, ...finalReleaseDataset].map((item) => [item.id, item]),
+)
+
 export function getRedactedSummary(summary: AmaEvalSummary): AmaEvalSummary {
-  const terms = [
-    ...sanitizedForbiddenTerms,
-    ...frozen.forbidden_terms,
-    ...summary.results.flatMap((result) => {
-      const evalCase = [...amaEvalDataset, ...finalReleaseDataset].find(
-        (item) => item.id === result.id,
-      )
-      return evalCase?.forbiddenSubstrings ?? []
-    }),
-  ]
+  const globalPrivateTerms = [...sanitizedForbiddenTerms, ...frozen.forbidden_terms]
   const safe = {
     ...summary,
     results: summary.results.map((result) => ({ ...result, output: result.redactedOutput })),
@@ -192,7 +188,7 @@ export function getRedactedSummary(summary: AmaEvalSummary): AmaEvalSummary {
   // Redact private canaries from diagnostics and judge explanations as well as complete answers.
   const redacted = JSON.parse(
     JSON.stringify(safe, (_key, value: unknown) =>
-      typeof value === 'string' ? redactText(value, terms) : value,
+      typeof value === 'string' ? redactText(value, globalPrivateTerms) : value,
     ),
   ) as AmaEvalSummary
   // Declared tool names are public code identifiers, not retrieval payloads.
@@ -201,13 +197,22 @@ export function getRedactedSummary(summary: AmaEvalSummary): AmaEvalSummary {
   for (let index = 0; index < summary.results.length; index += 1) {
     const source = summary.results[index]!
     const target = redacted.results[index]!
+    const caseTerms = EVAL_CASES_BY_ID.get(source.id)?.forbiddenSubstrings ?? []
+    if (caseTerms.length > 0) {
+      target.output = redactText(target.output, caseTerms)
+      target.redactedOutput = redactText(target.redactedOutput, caseTerms)
+      target.scores = target.scores.map((score) => ({
+        ...score,
+        details: redactText(score.details, caseTerms),
+      }))
+    }
     target.toolCalls = source.toolCalls.map((name) =>
-      knownTools.has(name) ? name : redactText(name, terms),
+      knownTools.has(name) ? name : redactText(name, globalPrivateTerms),
     )
     if (source.diagnostics?.toolSequence && target.diagnostics) {
       target.diagnostics.toolSequence = source.diagnostics.toolSequence.map(({ step, name }) => ({
         step,
-        name: knownTools.has(name) ? name : redactText(name, terms),
+        name: knownTools.has(name) ? name : redactText(name, globalPrivateTerms),
       }))
     }
     source.diagnostics?.toolOutcomes?.forEach(({ name }, outcomeIndex) => {
@@ -229,14 +234,16 @@ export function getRedactedSummary(summary: AmaEvalSummary): AmaEvalSummary {
   return redacted
 }
 
-async function writeArtifacts(
+export async function writeArtifacts(
   summary: AmaEvalSummary,
   bindings: ReturnType<typeof readEvidenceBindings>,
+  resultsDir: URL = RESULTS_DIR,
 ): Promise<void> {
-  await mkdir(RESULTS_DIR, { recursive: true })
-  const evidence = buildBehavioralEvidence(getRedactedSummary(summary), bindings)
+  await mkdir(resultsDir, { recursive: true })
+  const redactedSummary = getRedactedSummary(summary)
+  const evidence = buildBehavioralEvidence(redactedSummary, bindings)
   const json = `${JSON.stringify(evidence, null, 2)}\n`
-  const file = new URL(`${summary.metadata!.runId}.json`, RESULTS_DIR)
+  const file = new URL(`${summary.metadata!.runId}.json`, resultsDir)
   await writeFile(file, json, { flag: 'wx' })
   const requestedOutput = process.env.AMA_EVAL_OUTPUT_PATH?.trim()
   if (requestedOutput) {
@@ -244,10 +251,13 @@ async function writeArtifacts(
     await mkdir(dirname(outputPath), { recursive: true })
     await writeFile(outputPath, json, { flag: 'wx' })
   }
-  await writeFile(new URL('latest.json', RESULTS_DIR), json)
+  await writeFile(new URL('latest.json', resultsDir), json)
   console.log(`Evidence: ${file.pathname}`)
   if (process.env.GITHUB_STEP_SUMMARY) {
-    await appendFile(process.env.GITHUB_STEP_SUMMARY, `${formatAmaEvalSummaryMarkdown(summary)}\n`)
+    await appendFile(
+      process.env.GITHUB_STEP_SUMMARY,
+      `${formatAmaEvalSummaryMarkdown(redactedSummary)}\n`,
+    )
   }
 }
 
@@ -283,11 +293,18 @@ async function verifyFinalDecision(
     report.configuration.promptSha256 !== summaryConfig.metadata.promptSha256 ||
     report.configuration.scorerSha256 !== summaryConfig.metadata.scorerSha256 ||
     report.configuration.transportSha256 !== summaryConfig.metadata.transportSha256 ||
-    report.configuration.fixtureSha256 !==
-      (await hashFiles([new URL('./fixtures.ts', import.meta.url)])) ||
+    report.configuration.fixtureSha256 !== summaryConfig.metadata.selectionFixtureSha256 ||
+    (report.configuration.selectionFixtureSha256 !== undefined &&
+      report.configuration.selectionFixtureSha256 !==
+        summaryConfig.metadata.selectionFixtureSha256) ||
+    (report.configuration.finalFixtureSha256 !== undefined &&
+      report.configuration.finalFixtureSha256 !== summaryConfig.metadata.finalFixtureSha256) ||
     report.configuration.datasetSha256 !== summaryConfig.metadata.selectionDatasetSha256 ||
     report.configuration.finalDatasetSha256 !== FINAL_RELEASE_DATASET_SHA256 ||
     report.configuration.sdkVersion !== summaryConfig.metadata.sdkVersion ||
+    (report.configuration.openaiCompatibleSdkVersion !== undefined &&
+      report.configuration.openaiCompatibleSdkVersion !==
+        summaryConfig.metadata.openaiCompatibleSdkVersion) ||
     sha256(report.configuration.callSettings) !== sha256(comparison.callSettings) ||
     sha256(report.configuration.judgeModelConfig) !== sha256(comparison.judgeModelConfig) ||
     sha256(report.configuration.judgeCallSettings) !== sha256(comparison.judgeCallSettings)
@@ -303,15 +320,21 @@ async function verifyFinalDecision(
   bindings.selection_decision_sha256 = report.selection_decision_sha256
 }
 
-export async function runAmaEvalSuite(options: RunAmaEvalOptions = {}): Promise<AmaEvalSummary> {
+async function prepareAmaEvalSuite(
+  options: RunAmaEvalOptions = {},
+  { dryRun = false }: { dryRun?: boolean } = {},
+) {
   assertFrozenFinalSuite()
   const profile = options.profile ?? getEvalProfile()
   const partition = options.partition ?? getEvalPartition()
   if (partition === 'final' && profile !== 'production') {
     throw new Error('The frozen final suite can only run with the production profile.')
   }
-  const bindings = readEvidenceBindings(partition)
+  const bindings = readEvidenceBindings(partition, { requireFinalAttemptId: !dryRun })
   const modelConfig = getEvalModelConfig(profile)
+  if (modelConfig.inference) {
+    parseAmaInferenceHeaders(process.env.AMA_INFERENCE_HEADERS, 'AMA_INFERENCE_HEADERS')
+  }
   const callSettings = getEvalCallSettings(modelConfig, profile, options.maxOutputTokens)
   const useJudge =
     options.useJudge ??
@@ -340,6 +363,11 @@ export async function runAmaEvalSuite(options: RunAmaEvalOptions = {}): Promise<
   const dataset = partition === 'selection' ? amaEvalDataset : finalReleaseDataset
   const startedAt = new Date().toISOString()
   const promptManifest = createAmaPromptManifest(callSettings)
+  const selectionFixtureSha256 = await hashFiles([new URL('./fixtures.ts', import.meta.url)])
+  const finalFixtureSha256 = await hashFiles([
+    new URL('./final-release.json', import.meta.url),
+    new URL('./release.ts', import.meta.url),
+  ])
   const metadata: NonNullable<AmaEvalSummary['metadata']> = {
     runId: `${partition}-${profile}-${Date.now()}-${randomUUID()}`,
     profile,
@@ -348,14 +376,9 @@ export async function runAmaEvalSuite(options: RunAmaEvalOptions = {}): Promise<
       partition === 'selection' ? SELECTION_DATASET_SHA256 : FINAL_RELEASE_DATASET_SHA256,
     selectionDatasetSha256: SELECTION_DATASET_SHA256,
     finalDatasetSha256: FINAL_RELEASE_DATASET_SHA256,
-    fixtureSha256: await hashFiles(
-      partition === 'selection'
-        ? [new URL('./fixtures.ts', import.meta.url)]
-        : [
-            new URL('./final-release.json', import.meta.url),
-            new URL('./release.ts', import.meta.url),
-          ],
-    ),
+    fixtureSha256: partition === 'selection' ? selectionFixtureSha256 : finalFixtureSha256,
+    selectionFixtureSha256,
+    finalFixtureSha256,
     scorerSha256: await hashFiles([new URL('./scorers.ts', import.meta.url)]),
     transportSha256: await hashFiles([
       new URL('./stream.ts', import.meta.url),
@@ -365,10 +388,14 @@ export async function runAmaEvalSuite(options: RunAmaEvalOptions = {}): Promise<
       new URL('../../lib/ama-agent.ts', import.meta.url),
       new URL('../../lib/ama-source-policy.ts', import.meta.url),
       new URL('../../lib/ama-model-config.ts', import.meta.url),
+      new URL('../../lib/ama-model-reliability.ts', import.meta.url),
+      new URL('../../lib/ama-stream-diagnostics.ts', import.meta.url),
+      new URL('../../lib/ama-defaults.json', import.meta.url),
       new URL('../../lib/ama-structured-answer.ts', import.meta.url),
       new URL('../../lib/ama-structured-tool-call.ts', import.meta.url),
       new URL('./profiles.ts', import.meta.url),
       new URL('./release.ts', import.meta.url),
+      new URL('./evidence.ts', import.meta.url),
     ]),
     promptSha256: sha256({
       instructions: promptManifest.instructions,
@@ -380,6 +407,14 @@ export async function runAmaEvalSuite(options: RunAmaEvalOptions = {}): Promise<
     sdkVersion: (
       JSON.parse(
         await readFile(new URL('../../node_modules/ai/package.json', import.meta.url), 'utf8'),
+      ) as { version: string }
+    ).version,
+    openaiCompatibleSdkVersion: (
+      JSON.parse(
+        await readFile(
+          new URL('../../node_modules/@ai-sdk/openai-compatible/package.json', import.meta.url),
+          'utf8',
+        ),
       ) as { version: string }
     ).version,
     judgeModel: useJudge ? judgeModel : null,
@@ -395,6 +430,43 @@ export async function runAmaEvalSuite(options: RunAmaEvalOptions = {}): Promise<
   }
   // Validate optional cost inputs before starting any paid work.
   buildEvalMetrics({ results: [] } as unknown as AmaEvalSummary)
+  return {
+    partition,
+    bindings,
+    modelConfig,
+    callSettings,
+    useJudge,
+    judgeRequired,
+    judgeModelConfig,
+    concurrency,
+    dataset,
+    metadata,
+  }
+}
+
+export async function verifyAmaFinalDecisionOnly(options: RunAmaEvalOptions = {}): Promise<void> {
+  if (options.partition && options.partition !== 'final') {
+    throw new Error('verify-decision requires partition "final".')
+  }
+  if (!options.partition && process.env.AMA_EVAL_SUITE?.trim() && getEvalPartition() !== 'final') {
+    throw new Error('verify-decision requires AMA_EVAL_SUITE=final.')
+  }
+  await prepareAmaEvalSuite({ ...options, partition: 'final' }, { dryRun: true })
+}
+
+export async function runAmaEvalSuite(options: RunAmaEvalOptions = {}): Promise<AmaEvalSummary> {
+  const {
+    partition,
+    bindings,
+    modelConfig,
+    callSettings,
+    useJudge,
+    judgeRequired,
+    judgeModelConfig,
+    concurrency,
+    dataset,
+    metadata,
+  } = await prepareAmaEvalSuite(options)
   const results = await mapWithConcurrency(dataset, concurrency, async (evalCase) => {
     let generation: Awaited<ReturnType<typeof generatePublicEvalCase>>
     try {

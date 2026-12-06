@@ -411,17 +411,16 @@ describe('production AMA route → SDK transport', () => {
     }
   })
 
-  it('executes structured public and resume arguments privately before streaming a decoded final answer', async () => {
+  it('short-circuits structured public and resume lookups privately before streaming a decoded final answer', async () => {
     vi.stubEnv('AMA_INFERENCE_BASE_URL', 'https://inference.example/v1')
     vi.stubEnv('AMA_DEPLOYMENT_MODEL', 'test-deployment')
     const fetchSpy = vi
       .spyOn(globalThis, 'fetch')
       .mockRejectedValue(new Error('Unexpected network'))
     const calls: GenerateParameters[] = []
-    const rawArguments = ['{\n}', '{ }']
     const decodedAnswer = 'I studied software systems. I keep learning through projects.'
     const rawAnswer = JSON.stringify({ answer: decodedAnswer })
-    const responses = [...rawArguments, rawAnswer, 'You are welcome.']
+    const responses = [rawAnswer, 'You are welcome.']
     state.model = new MockLanguageModelV3({
       doStream: async (parameters) => {
         const index = calls.push(parameters) - 1
@@ -472,15 +471,9 @@ describe('production AMA route → SDK transport', () => {
     expect(chat.error).toBeUndefined()
     expect(chat.status).toBe('ready')
     expect(getText(chat.messages.at(-1)!)).toBe(decodedAnswer)
-    expect(calls).toHaveLength(3)
+    expect(calls).toHaveLength(1)
     for (const [index, name] of ['get_public_site_content', 'get_resume'].entries()) {
-      expect(offeredTools(calls[index])).toEqual([name])
-      expect(calls[index]?.toolChoice).toEqual({ type: 'none' })
-      expect(calls[index]?.responseFormat).toMatchObject({
-        type: 'json',
-        schema: { type: 'object', properties: {}, additionalProperties: false },
-      })
-      expect(returnedSource(calls[2], name)).toMatchObject({
+      expect(returnedSource(calls[0], name)).toMatchObject({
         type: 'json',
         value: {
           available: true,
@@ -490,9 +483,9 @@ describe('production AMA route → SDK transport', () => {
         },
       })
     }
-    expect(calls[2]?.responseFormat).toMatchObject({ type: 'json', name: 'ama_answer' })
-    expect(calls[2]?.toolChoice).toEqual({ type: 'none' })
-    expect(offeredTools(calls[2])).toEqual([])
+    expect(calls[0]?.responseFormat).toMatchObject({ type: 'json', name: 'ama_answer' })
+    expect(calls[0]?.toolChoice).toEqual({ type: 'none' })
+    expect(offeredTools(calls[0])).toEqual([])
 
     const storedHistory = JSON.stringify(chat.messages)
     const restoredChat = new Chat({ transport, messages: JSON.parse(storedHistory) })
@@ -501,12 +494,12 @@ describe('production AMA route → SDK transport', () => {
 
     expect(restoredChat.error).toBeUndefined()
     expect(restoredChat.status).toBe('ready')
-    expect(calls).toHaveLength(4)
-    expect(calls[3]?.prompt).toContainEqual({
+    expect(calls).toHaveLength(2)
+    expect(calls[1]?.prompt).toContainEqual({
       role: 'assistant',
       content: [{ type: 'text', text: decodedAnswer }],
     })
-    expect(JSON.stringify(calls[3]?.prompt)).not.toMatch(/PRIVATE_|amaStructured|rawJson/)
+    expect(JSON.stringify(calls[1]?.prompt)).not.toMatch(/PRIVATE_|amaStructured|rawJson/)
     expect(fetchSpy).not.toHaveBeenCalled()
     expect(state.persist).toHaveBeenCalledTimes(2)
     const trace: Traces.AmaTracePayload = state.persist.mock.calls[0]?.[0]
@@ -519,13 +512,13 @@ describe('production AMA route → SDK transport', () => {
       'get_resume',
     ])
     expect(new Set(tracedCalls.map((part) => part.toolCallId)).size).toBe(2)
-    for (const [index, part] of tracedCalls.entries()) {
+    for (const part of tracedCalls) {
       expect(part.input).toEqual({})
       expect(part.providerOptions).toMatchObject({
-        inference: { diagnostic: `PRIVATE_STRUCTURED_PROVIDER_${index}` },
         amaStructuredToolCall: {
-          rawJson: rawArguments[index],
-          finishReason: { unified: 'stop', raw: 'stop' },
+          rawJson: '{}',
+          finishReason: { unified: 'tool-calls', raw: 'tool_calls' },
+          shortCircuited: true,
         },
       })
     }
@@ -537,7 +530,7 @@ describe('production AMA route → SDK transport', () => {
       if (result.type !== 'tool-result') {
         throw new Error('Expected original tool result in trace')
       }
-      expect(result.output).toEqual(returnedSource(calls[2], result.toolName))
+      expect(result.output).toEqual(returnedSource(calls[0], result.toolName))
     }
     expect(JSON.stringify(tracedResults)).toContain('PRIVATE_resume/private.md')
     expect(assistantParts.filter((part) => part.type === 'text')).toEqual([
@@ -546,7 +539,7 @@ describe('production AMA route → SDK transport', () => {
         text: decodedAnswer,
         providerOptions: {
           amaStructuredAnswer: { rawJson: rawAnswer },
-          inference: { diagnostic: 'PRIVATE_STRUCTURED_PROVIDER_2' },
+          inference: { diagnostic: 'PRIVATE_STRUCTURED_PROVIDER_0' },
         },
       }),
     ])
@@ -557,7 +550,7 @@ describe('production AMA route → SDK transport', () => {
       ...requests,
     ]) {
       expect(browserData).not.toMatch(
-        /PRIVATE_|tool-|get_public_site_content|get_resume|sourceKind|retrievalStatus|executionStatus|amaStructured|rawJson/,
+        /PRIVATE_|tool-|get_public_site_content|get_resume|sourceKind|retrievalStatus|executionStatus|amaStructured|rawJson|shortCircuited/,
       )
       expect(browserData).not.toContain(rawAnswer)
     }

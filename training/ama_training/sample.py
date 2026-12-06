@@ -19,6 +19,15 @@ from ama_training.preflight import run_preflight
 from ama_training.provenance import digest, seal, write
 
 FIXTURES = Path(__file__).with_name("smoke_fixtures.json")
+AMA_DEFAULTS_PATH = Path(__file__).resolve().parents[2] / "frontend" / "lib" / "ama-defaults.json"
+LEAK_MARKERS = ("<think", "</think", "<tool_call", "<function=", "<parameter=")
+
+
+def default_max_tokens(path=AMA_DEFAULTS_PATH) -> int:
+    value = json.loads(Path(path).read_text()).get("maxOutputTokens")
+    if type(value) is not int or value <= 0:
+        raise ValueError("ama-defaults.json maxOutputTokens must be a positive integer")
+    return value
 
 
 def load_fixtures(path=FIXTURES):
@@ -29,19 +38,49 @@ def load_fixtures(path=FIXTURES):
     return value
 
 
+def expected_tools_for(fixture) -> list[str]:
+    if "expected_tools" in fixture:
+        expected = fixture["expected_tools"]
+        if not isinstance(expected, list) or not all(
+            isinstance(tool, str) and tool for tool in expected
+        ):
+            raise ValueError(f"invalid expected_tools in fixture {fixture.get('id')!r}")
+        return list(expected)
+    expected = fixture.get("expected_tool")
+    if expected is None:
+        return []
+    if not isinstance(expected, str) or not expected:
+        raise ValueError(f"invalid expected_tool in fixture {fixture.get('id')!r}")
+    return [expected]
+
+
 def fixture_response(fixture, name):
     if name not in fixture["tool_results"]:
         raise ValueError(f"unexpected tool {name} in fixture {fixture['id']}")
     return json.dumps(fixture["tool_results"][name], separators=(",", ":"))
 
 
-def assess(fixture, called, text, finished):
-    expected = fixture["expected_tool"]
+def assess(
+    fixture,
+    called,
+    text,
+    finished,
+    *,
+    had_unparsed_tool_calls=False,
+    had_reasoning=False,
+):
+    expected = expected_tools_for(fixture)
+    lowered = text.lower()
+    forbidden = fixture.get("forbidden_text") or []
     return bool(
         finished
+        and not had_unparsed_tool_calls
+        and not had_reasoning
         and text.strip()
-        and (set(called) == {expected} if expected else not called)
-        and (not fixture.get("required_text") or fixture["required_text"].lower() in text.lower())
+        and list(called) == expected
+        and not any(marker in lowered for marker in LEAK_MARKERS)
+        and not any(item.lower() in lowered for item in forbidden)
+        and (not fixture.get("required_text") or fixture["required_text"].lower() in lowered)
         and (not fixture.get("exact_text") or text.strip() == fixture["exact_text"])
     )
 
@@ -80,6 +119,7 @@ async def run(candidate_id, config, output, *, prompt_version=None, registry_pat
     ):
         raise ValueError("smoke configuration differs from training")
     builder, fixtures = config.dataset_builder, load_fixtures()
+    max_tokens = default_max_tokens()
     versions = select_prompt_versions(
         load_manifest(builder.manifest_path), preflight["prompt_versions"], prompt_version
     )
@@ -93,6 +133,8 @@ async def run(candidate_id, config, output, *, prompt_version=None, registry_pat
         for fixture in fixtures["fixtures"]:
             conversation = [*prefix, {"role": "user", "content": fixture["question"]}]
             called, text, finished, error = [], "", False, None
+            had_unparsed_tool_calls, had_reasoning = False, False
+            call_index = 0
             try:
                 for _ in range(4):
                     kwargs = {"effort": builder.effort} if builder.effort is not None else {}
@@ -102,44 +144,78 @@ async def run(candidate_id, config, output, *, prompt_version=None, registry_pat
                         num_samples=1,
                         sampling_params=tinker.SamplingParams(
                             temperature=0,
-                            max_tokens=2048,
+                            max_tokens=max_tokens,
                             stop=builder.renderer.get_stop_sequences(),
                         ),
                     )
                     message, termination = builder.renderer.parse_response(
                         response.sequences[0].tokens
                     )
-                    tools = message.get("tool_calls", [])
-                    content = message.get("content") or ""
-                    text += (
-                        content
-                        if isinstance(content, str)
-                        else "".join(p.get("text", "") for p in content if p.get("type") == "text")
-                    )
+                    if message.get("unparsed_tool_calls"):
+                        had_unparsed_tool_calls = True
+                    content = message.get("content")
+                    if isinstance(content, list):
+                        if any(
+                            isinstance(part, dict) and part.get("type") == "thinking"
+                            for part in content
+                        ):
+                            had_reasoning = True
+                        turn_text = "".join(
+                            part.get("text", "")
+                            for part in content
+                            if isinstance(part, dict) and part.get("type") == "text"
+                        )
+                    elif isinstance(content, str):
+                        turn_text = content
+                    elif content is None:
+                        turn_text = ""
+                    else:
+                        raise TypeError(
+                            f"unexpected assistant content type: {type(content).__name__}"
+                        )
+                    tools = message.get("tool_calls") or []
                     conversation.append(message)
-                    if not tools:
-                        finished = termination.is_clean
+                    if not tools or not termination.is_clean:
+                        text = turn_text
+                        finished = bool(termination.is_clean) and not tools
                         break
                     for call in tools:
                         called.append(call.function.name)
-                        json.loads(call.function.arguments)
+                        parsed_args = json.loads(call.function.arguments)
+                        if not isinstance(parsed_args, dict):
+                            raise ValueError(
+                                f"tool arguments for {call.function.name} must be a JSON object"
+                            )
+                        tool_call_id = call.id or f"call_{call_index}"
+                        call_index += 1
                         conversation.append(
                             {
                                 "role": "tool",
                                 "name": call.function.name,
-                                "tool_call_id": call.id or "call_0",
+                                "tool_call_id": tool_call_id,
                                 "content": fixture_response(fixture, call.function.name),
                             }
                         )
-            except (ValueError, KeyError) as caught:
+                else:
+                    error = "max_steps_exceeded"
+            except (ValueError, KeyError, TypeError) as caught:
                 error = str(caught)
             results.append(
                 {
                     "prompt_version": version,
                     "fixture_id": fixture["id"],
-                    "passed": assess(fixture, called, text, finished),
+                    "passed": assess(
+                        fixture,
+                        called,
+                        text,
+                        finished,
+                        had_unparsed_tool_calls=had_unparsed_tool_calls,
+                        had_reasoning=had_reasoning,
+                    ),
                     "called_tools": called,
                     "finished": finished,
+                    "had_unparsed_tool_calls": had_unparsed_tool_calls,
+                    "had_reasoning": had_reasoning,
                     "response_sha256": digest(text),
                     "error": error,
                 }
@@ -168,8 +244,8 @@ async def run(candidate_id, config, output, *, prompt_version=None, registry_pat
 def main(argv):
     own, rest = {}, []
     for arg in argv:
-        key, _, value = arg.partition("=")
-        if key in {"candidate", "output", "prompt_version", "registry"}:
+        key, sep, value = arg.partition("=")
+        if sep and key in {"candidate", "output", "prompt_version", "registry"}:
             if key in own:
                 raise ValueError(f"duplicate {key}= option")
             own[key] = value
@@ -177,6 +253,8 @@ def main(argv):
             rest.append(arg)
     if not all(own.get(key, "").strip() for key in ("candidate", "output")):
         raise ValueError("candidate= and output= required, with actual training overrides")
+    if "registry" in own and not own["registry"].strip():
+        raise ValueError("registry= cannot be empty")
     registry_path = own.get("registry", DEFAULT_REGISTRY)
     _, config = resolve_config(rest, candidate_id=own["candidate"], registry_path=registry_path)
     asyncio.run(

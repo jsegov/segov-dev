@@ -1,5 +1,6 @@
 import { Output, wrapLanguageModel, type LanguageModel, type LanguageModelMiddleware } from 'ai'
 import { z } from 'zod'
+import { markRetryableEmptyStructuredOutputError } from '@/lib/ama-model-reliability'
 
 type Model = Parameters<typeof wrapLanguageModel>[0]['model']
 type StreamPart =
@@ -12,26 +13,33 @@ const MAX_JSON_CHARACTERS = 65536
 const FORMAT_INSTRUCTION =
   'For this final answer, return exactly one JSON object with a single string field named answer. Put the complete user-facing answer in that field. All source and disclosure restrictions remain in force.'
 
-function invalidAnswer(): Error {
+function invalidAnswer(options?: { retryableEmpty?: boolean }): Error {
   // The existing route classifies this token without exposing parser input.
   const error = new Error('AMA_ERROR:provider_response')
   error.name = 'AmaStructuredAnswerError'
-  return error
+  return options?.retryableEmpty ? markRetryableEmptyStructuredOutputError(error) : error
 }
 
-function completeAnswer(text: string): string {
+function completeAnswer(text: string, options?: { allowRetryableEmpty?: boolean }): string {
+  if (!text.trim()) {
+    throw invalidAnswer({ retryableEmpty: options?.allowRetryableEmpty })
+  }
+
+  let parsed: { answer: string }
   try {
-    const { answer } = answerSchema.parse(JSON.parse(text))
-    if (
-      !answer.trim() ||
-      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(answer)
-    ) {
-      throw invalidAnswer()
-    }
-    return answer
+    parsed = answerSchema.parse(JSON.parse(text))
   } catch {
     throw invalidAnswer()
   }
+
+  const { answer } = parsed
+  if (!answer.trim()) {
+    throw invalidAnswer({ retryableEmpty: options?.allowRetryableEmpty })
+  }
+  if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(answer)) {
+    throw invalidAnswer()
+  }
+  return answer
 }
 
 function createStructuredAnswerMiddleware(): LanguageModelMiddleware {
@@ -61,7 +69,9 @@ function createStructuredAnswerMiddleware(): LanguageModelMiddleware {
       if (rawJson.length > MAX_JSON_CHARACTERS) {
         throw invalidAnswer()
       }
-      const answer = completeAnswer(rawJson)
+      const answer = completeAnswer(rawJson, {
+        allowRetryableEmpty: result.finishReason.unified === 'stop',
+      })
       let firstText = true
       return {
         ...result,
@@ -155,7 +165,13 @@ function createStructuredAnswerMiddleware(): LanguageModelMiddleware {
               }
               if (part.type === 'finish') {
                 if (!toolActivity && !providerError) {
-                  emitAnswer(completeAnswer(rawJson), controller)
+                  emitAnswer(
+                    completeAnswer(rawJson, {
+                      allowRetryableEmpty:
+                        part.finishReason.unified === 'stop' && !emittedAnswer.trim(),
+                    }),
+                    controller,
+                  )
                 }
                 if (textId !== undefined) {
                   controller.enqueue({

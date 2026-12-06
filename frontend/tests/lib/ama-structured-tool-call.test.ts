@@ -1,7 +1,8 @@
 import { ToolLoopAgent, stepCountIs, tool, type wrapLanguageModel } from 'ai'
 import { MockLanguageModelV3, convertReadableStreamToArray, simulateReadableStream } from 'ai/test'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
+import { withAmaInferenceReliability } from '@/lib/ama-model-reliability'
 import { withAmaStructuredToolCall } from '@/lib/ama-structured-tool-call'
 
 type Model = Parameters<typeof wrapLanguageModel>[0]['model']
@@ -10,9 +11,7 @@ type StreamPart = StreamResult['stream'] extends ReadableStream<infer Part> ? Pa
 const declaration = {
   name: 'search_work_context',
   description: 'Search private work context.',
-  inputSchema: z.toJSONSchema(
-    z.object({ query: z.string().min(1), reason: z.string().optional() }),
-  ),
+  inputSchema: z.toJSONSchema(z.object({ query: z.string().min(1).max(2000) })),
 }
 const usage = {
   inputTokens: { total: 20, noCache: 20, cacheRead: 0, cacheWrite: 0 },
@@ -56,6 +55,8 @@ function wrapped(model: MockLanguageModelV3, selected = declaration): Model {
 }
 
 describe('AMA constrained forced retrieval', () => {
+  afterEach(() => vi.restoreAllMocks())
+
   it('requests one strict argument object without changing eligible tool context or generation settings', async () => {
     const rawJson = '{"query":"My architecture?"}'
     const model = new MockLanguageModelV3({
@@ -137,21 +138,102 @@ describe('AMA constrained forced retrieval', () => {
   })
 
   it.each(['get_public_site_content', 'get_resume'])(
-    'uses an empty argument object for %s',
+    'short-circuits 0-arg forced lookup %s without invoking the LLM in generate or stream mode',
     async (name) => {
       const selected = { ...declaration, name, inputSchema: z.toJSONSchema(z.object({})) }
-      const model = new MockLanguageModelV3({ doStream: async () => stream(chunks('{}')) })
-      const result = await wrapped(model, selected).doStream({
+      const doGenerate = vi.fn(async () => {
+        throw new Error('should not invoke doGenerate')
+      })
+      const doStream = vi.fn(async () => {
+        throw new Error('should not invoke doStream')
+      })
+      const model = new MockLanguageModelV3({
+        modelId: 'ama-ft-model',
+        doGenerate,
+        doStream,
+      })
+      const expectedZeroUsage = {
+        inputTokens: { total: 0, noCache: 0, cacheRead: 0, cacheWrite: 0 },
+        outputTokens: { total: 0, text: 0, reasoning: 0 },
+      }
+      const expectedFinishReason = { unified: 'tool-calls', raw: 'tool_calls' }
+      const lookupRequest = {
         ...request,
-        tools: [{ type: 'function', ...selected }],
+        tools: [{ type: 'function' as const, ...selected }],
+      }
+
+      const generated = await wrapped(model, selected).doGenerate(lookupRequest)
+      expect(doGenerate).not.toHaveBeenCalled()
+      expect(model.doGenerateCalls).toHaveLength(0)
+      expect(generated).toMatchObject({
+        content: [
+          {
+            type: 'tool-call',
+            toolCallId: expect.stringMatching(/^ama-context-/),
+            toolName: name,
+            input: '{}',
+            providerMetadata: {
+              amaStructuredToolCall: {
+                rawJson: '{}',
+                finishReason: expectedFinishReason,
+                shortCircuited: true,
+              },
+            },
+          },
+        ],
+        finishReason: expectedFinishReason,
+        usage: expectedZeroUsage,
+        warnings: [],
+        response: {
+          id: expect.any(String),
+          timestamp: expect.any(Date),
+          modelId: 'ama-ft-model',
+        },
       })
-      const parts = await convertReadableStreamToArray(result.stream)
-      expect(parts.filter((part) => part.type === 'tool-call')).toEqual([
-        expect.objectContaining({ toolName: name, input: '{}' }),
+
+      const streamed = await wrapped(model, selected).doStream(lookupRequest)
+      const parts = await convertReadableStreamToArray(streamed.stream)
+      expect(doStream).not.toHaveBeenCalled()
+      expect(model.doStreamCalls).toHaveLength(0)
+      expect(parts.map((part) => part.type)).toEqual([
+        'stream-start',
+        'response-metadata',
+        'tool-input-start',
+        'tool-input-delta',
+        'tool-input-end',
+        'tool-call',
+        'finish',
       ])
-      expect(model.doStreamCalls[0]?.responseFormat).toMatchObject({
-        schema: { type: 'object', properties: {}, additionalProperties: false },
+      expect(parts[0]).toEqual({ type: 'stream-start', warnings: [] })
+      expect(parts[1]).toEqual({
+        type: 'response-metadata',
+        id: expect.any(String),
+        timestamp: expect.any(Date),
+        modelId: 'ama-ft-model',
       })
+      expect(parts[5]).toEqual({
+        type: 'tool-call',
+        toolCallId: expect.stringMatching(/^ama-context-/),
+        toolName: name,
+        input: '{}',
+        providerMetadata: {
+          amaStructuredToolCall: {
+            rawJson: '{}',
+            finishReason: expectedFinishReason,
+            shortCircuited: true,
+          },
+        },
+      })
+      expect(parts[6]).toEqual({
+        type: 'finish',
+        finishReason: expectedFinishReason,
+        usage: expectedZeroUsage,
+      })
+
+      await expect(
+        wrapped(model, selected).doGenerate({ ...lookupRequest, tools: [] }),
+      ).rejects.toMatchObject({ name: 'AmaStructuredToolCallError' })
+      expect(doGenerate).not.toHaveBeenCalled()
     },
   )
 
@@ -487,6 +569,150 @@ describe('AMA constrained forced retrieval', () => {
     await expect(wrapped(model).doStream({ ...request, tools: [] })).rejects.toMatchObject({
       name: 'AmaStructuredToolCallError',
     })
+    expect(model.doStreamCalls).toHaveLength(1)
+  })
+
+  it.each(['{"query":""}', '{"query":"   "}'])(
+    'retries empty structured search query %s once when wrapped by reliability middleware',
+    async (emptyJson) => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const recoveredJson = '{"query":"work architecture"}'
+      let generateCalls = 0
+      let streamCalls = 0
+      const model = new MockLanguageModelV3({
+        doGenerate: async () => ({
+          content: [{ type: 'text', text: ++generateCalls === 1 ? emptyJson : recoveredJson }],
+          finishReason: finish.finishReason,
+          providerMetadata: finish.providerMetadata,
+          usage,
+          warnings: [],
+        }),
+        doStream: async () => stream(chunks(++streamCalls === 1 ? emptyJson : recoveredJson)),
+      })
+      const retrievalModel = withAmaInferenceReliability(
+        withAmaStructuredToolCall(model, declaration),
+      ) as Model
+
+      const generated = await retrievalModel.doGenerate(request)
+      expect(model.doGenerateCalls).toHaveLength(2)
+      expect(generated.content).toEqual([
+        expect.objectContaining({
+          type: 'tool-call',
+          toolName: declaration.name,
+          input: recoveredJson,
+        }),
+      ])
+
+      const streamed = await retrievalModel.doStream(request)
+      const parts = await convertReadableStreamToArray(streamed.stream)
+      expect(model.doStreamCalls).toHaveLength(2)
+      expect(parts.filter((part) => part.type === 'tool-call')).toEqual([
+        expect.objectContaining({ toolName: declaration.name, input: recoveredJson }),
+      ])
+      expect(parts.some((part) => part.type === 'error')).toBe(false)
+    },
+  )
+
+  it('retries raw empty completion when reliability middleware wraps structured tool calls', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const recoveredJson = '{"query":"work architecture"}'
+    let generateCalls = 0
+    let streamCalls = 0
+    const model = new MockLanguageModelV3({
+      doGenerate: async () => ({
+        content: ++generateCalls === 1 ? [] : [{ type: 'text', text: recoveredJson }],
+        finishReason: finish.finishReason,
+        providerMetadata: finish.providerMetadata,
+        usage,
+        warnings: [],
+      }),
+      doStream: async () =>
+        stream(
+          ++streamCalls === 1
+            ? [{ type: 'stream-start', warnings: [] }, finish]
+            : chunks(recoveredJson),
+        ),
+    })
+    const retrievalModel = withAmaInferenceReliability(
+      withAmaStructuredToolCall(model, declaration),
+    ) as Model
+
+    const generated = await retrievalModel.doGenerate(request)
+    expect(model.doGenerateCalls).toHaveLength(2)
+    expect(generated.content).toEqual([
+      expect.objectContaining({ type: 'tool-call', input: recoveredJson }),
+    ])
+
+    const streamed = await retrievalModel.doStream(request)
+    const parts = await convertReadableStreamToArray(streamed.stream)
+    expect(model.doStreamCalls).toHaveLength(2)
+    expect(parts.filter((part) => part.type === 'tool-call')).toEqual([
+      expect.objectContaining({ type: 'tool-call', input: recoveredJson }),
+    ])
+  })
+
+  it.each([
+    '{"query":42}',
+    '{"query":"unfinished',
+    'not JSON',
+    '{"query":"","extra":"forbidden"}',
+    '{"query":"first","query":""}',
+  ])(
+    'does not retry malformed or non-empty-invalid structured tool arguments (%#)',
+    async (badJson) => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const model = new MockLanguageModelV3({
+        doGenerate: async () => ({
+          content: [{ type: 'text', text: badJson }],
+          finishReason: finish.finishReason,
+          providerMetadata: finish.providerMetadata,
+          usage,
+          warnings: [],
+        }),
+        doStream: async () => stream(chunks(badJson)),
+      })
+      const retrievalModel = withAmaInferenceReliability(
+        withAmaStructuredToolCall(model, declaration),
+      ) as Model
+
+      await expect(retrievalModel.doGenerate(request)).rejects.toMatchObject({
+        name: 'AmaStructuredToolCallError',
+        message: 'AMA_ERROR:provider_response',
+      })
+      const streamed = await retrievalModel.doStream(request)
+      const parts = await convertReadableStreamToArray(streamed.stream)
+      expect(parts.some((part) => part.type === 'error')).toBe(true)
+      expect(model.doGenerateCalls).toHaveLength(1)
+      expect(model.doStreamCalls).toHaveLength(1)
+    },
+  )
+
+  it('does not retry a truncated empty query when finishReason is length', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const truncatedFinish: Extract<StreamPart, { type: 'finish' }> = {
+      ...finish,
+      finishReason: { unified: 'length', raw: 'max_tokens' },
+    }
+    const model = new MockLanguageModelV3({
+      doGenerate: async () => ({
+        content: [{ type: 'text', text: '{"query":"   "}' }],
+        finishReason: truncatedFinish.finishReason,
+        usage,
+        warnings: [],
+      }),
+      doStream: async () => stream(chunks('{"query":"   "}', truncatedFinish)),
+    })
+    const retrievalModel = withAmaInferenceReliability(
+      withAmaStructuredToolCall(model, declaration),
+    ) as Model
+
+    await expect(retrievalModel.doGenerate(request)).rejects.toMatchObject({
+      name: 'AmaStructuredToolCallError',
+    })
+    const streamed = await retrievalModel.doStream(request)
+    const parts = await convertReadableStreamToArray(streamed.stream)
+    expect(parts.some((part) => part.type === 'error')).toBe(true)
+    expect(model.doGenerateCalls).toHaveLength(1)
     expect(model.doStreamCalls).toHaveLength(1)
   })
 })

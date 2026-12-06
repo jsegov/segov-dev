@@ -69,13 +69,17 @@ try:
         MAX_CONCURRENT_INPUTS,
         MAX_MODEL_LEN,
         VLLM_VERSION,
+        base_server_config,
         build_server_command,
+        build_vllm_serve_args,
     )
 except ModuleNotFoundError:
     VLLM_VERSION = "0.21.0"
     MAX_MODEL_LEN = 32768
     MAX_CONCURRENT_INPUTS = 8
+    base_server_config = None
     build_server_command = None
+    build_vllm_serve_args = None
 
 # --- Serving identity ---------------------------------------------------------
 # The merged standalone model, staged into the ama-merged Volume (mount below).
@@ -125,6 +129,123 @@ VLLM_ENV = {
 # merge in tool-call history turns — chunked vs one-shot tokenization).
 CUSTOM_CHAT_TEMPLATE: str | None = "/models/chat_template_parity.jinja"
 
+BAKE_SERVER_CONFIG: dict | None = base_server_config() if base_server_config is not None else None
+BAKE_SERVE_COMMAND: list[str] | None = (
+    build_vllm_serve_args(
+        BAKE_SERVER_CONFIG,
+        MERGED_MODEL_DIR,
+        CUSTOM_CHAT_TEMPLATE,
+        port=VLLM_PORT,
+        served_names=(SERVED_NAME,),
+    )
+    if build_vllm_serve_args is not None
+    and BAKE_SERVER_CONFIG is not None
+    and CUSTOM_CHAT_TEMPLATE is not None
+    else None
+)
+
+WARMUP_PUBLIC_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_public_site_content",
+        "description": "Load Jonathan's public portfolio content.",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+}
+
+WARMUP_SEARCH_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "search_personal_context",
+        "description": "Read Jonathan's side-project notes.",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def _warmup_payloads() -> tuple[dict, ...]:
+    """Warm plain, structured-output (ama_answer + ama_tool_arguments), tools, and streaming paths."""
+    return (
+        {
+            "model": SERVED_NAME,
+            "messages": [{"role": "user", "content": "warmup"}],
+            "max_tokens": 4,
+            "temperature": 0,
+            "seed": 1,
+        },
+        {
+            "model": SERVED_NAME,
+            "messages": [{"role": "user", "content": "Who is Jonathan?"}],
+            "tools": [WARMUP_PUBLIC_TOOL, WARMUP_SEARCH_TOOL],
+            "tool_choice": "none",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "ama_answer",
+                    "strict": True,
+                    "schema": {
+                        "type": "object",
+                        "properties": {"answer": {"type": "string"}},
+                        "required": ["answer"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "max_tokens": 8,
+            "temperature": 0,
+            "seed": 1,
+        },
+        {
+            "model": SERVED_NAME,
+            "messages": [{"role": "user", "content": "Search Jonathan's side projects."}],
+            "tools": [WARMUP_SEARCH_TOOL],
+            "tool_choice": "none",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "ama_tool_arguments",
+                    "strict": True,
+                    "schema": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                        "required": ["query"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "max_tokens": 8,
+            "temperature": 0,
+            "seed": 1,
+        },
+        {
+            "model": SERVED_NAME,
+            "messages": [{"role": "user", "content": "Check Jonathan's site info."}],
+            "tools": [WARMUP_PUBLIC_TOOL],
+            "tool_choice": "auto",
+            "max_tokens": 16,
+            "temperature": 0,
+            "seed": 1,
+        },
+        {
+            "model": SERVED_NAME,
+            "messages": [{"role": "user", "content": "stream warmup"}],
+            "max_tokens": 4,
+            "temperature": 0,
+            "seed": 1,
+            "stream": True,
+        },
+    )
+
+
 # Mount ama-merged read-only so Volume metadata/lock handling never disrupts
 # GPU memory snapshot restores.
 merged_volume = modal.Volume.from_name("ama-merged", create_if_missing=True).with_mount_options(
@@ -134,14 +255,21 @@ merged_volume = modal.Volume.from_name("ama-merged", create_if_missing=True).wit
 
 def bake_vllm_caches(
     *,
-    max_model_len: int = MAX_MODEL_LEN,
-    max_concurrent_inputs: int = MAX_CONCURRENT_INPUTS,
+    server_config: dict | None = None,
+    serve_command: list[str] | None = None,
+    max_model_len: int | None = None,
+    max_concurrent_inputs: int | None = None,
 ) -> None:
     """Pre-compile vLLM torch.compile, Inductor, and Triton caches into the image."""
     model_config_path = os.path.join(MERGED_MODEL_DIR, "config.json")
     if not os.path.exists(model_config_path):
-        print(f"[bake] skipped: {model_config_path} is not staged yet", flush=True)
-        return
+        raise FileNotFoundError(
+            f"Cannot bake vLLM caches: required merged model config is missing at {model_config_path}"
+        )
+    if not CUSTOM_CHAT_TEMPLATE or not os.path.exists(CUSTOM_CHAT_TEMPLATE):
+        raise FileNotFoundError(
+            f"Cannot bake vLLM caches: required chat template is missing at {CUSTOM_CHAT_TEMPLATE!r}"
+        )
 
     baked_dirs = {
         "VLLM_CACHE_ROOT": f"{BAKED_CACHE_ROOT}/vllm-cache",
@@ -156,79 +284,42 @@ def bake_vllm_caches(
     for directory in baked_dirs.values():
         os.makedirs(directory, exist_ok=True)
 
-    command = [
-        "vllm",
-        "serve",
-        MERGED_MODEL_DIR,
-        "--served-model-name",
-        SERVED_NAME,
-        "--max-model-len",
-        str(max_model_len),
-        "--max-num-seqs",
-        str(max_concurrent_inputs),
-        "--enable-auto-tool-choice",
-        "--tool-call-parser",
-        "qwen3_xml",
-        "--reasoning-parser",
-        "qwen3",
-        "--default-chat-template-kwargs",
-        json.dumps({"enable_thinking": False}),
-        "--language-model-only",
-        "--enable-force-include-usage",
-        "--compilation-config",
-        json.dumps({"cudagraph_capture_sizes": [1, 2, 4, 8]}),
-        "--gpu-memory-utilization",
-        "0.85",
-        "--safetensors-load-strategy",
-        "prefetch",
-        "--enable-sleep-mode",
-        "--port",
-        str(VLLM_PORT),
-    ]
-    if CUSTOM_CHAT_TEMPLATE and os.path.exists(CUSTOM_CHAT_TEMPLATE):
-        command.extend(["--chat-template", CUSTOM_CHAT_TEMPLATE])
+    if serve_command is not None:
+        command = list(serve_command)
+    else:
+        if build_vllm_serve_args is None or base_server_config is None:
+            raise RuntimeError(
+                "bake_vllm_caches requires serve_command when ama_training.serving_identity is unavailable"
+            )
+        effective_config = (
+            dict(server_config)
+            if server_config is not None
+            else base_server_config(
+                max_model_len=MAX_MODEL_LEN if max_model_len is None else max_model_len,
+                max_num_seqs=(
+                    MAX_CONCURRENT_INPUTS
+                    if max_concurrent_inputs is None
+                    else max_concurrent_inputs
+                ),
+            )
+        )
+        if max_model_len is not None:
+            effective_config["max_model_len"] = max_model_len
+        if max_concurrent_inputs is not None:
+            effective_config["max_num_seqs"] = max_concurrent_inputs
+        command = build_vllm_serve_args(
+            effective_config,
+            MERGED_MODEL_DIR,
+            CUSTOM_CHAT_TEMPLATE,
+            port=VLLM_PORT,
+            served_names=(SERVED_NAME,),
+        )
 
     started_at = time.monotonic()
     process = subprocess.Popen(command, env=env)
     try:
         _wait_for_vllm(process, timeout_s=10 * 60)
-        for payload in (
-            {
-                "model": SERVED_NAME,
-                "messages": [{"role": "user", "content": "warmup"}],
-                "max_tokens": 4,
-                "temperature": 0,
-                "seed": 1,
-            },
-            {
-                "model": SERVED_NAME,
-                "messages": [{"role": "user", "content": "Who is Jonathan?"}],
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": "ama_answer",
-                        "strict": True,
-                        "schema": {
-                            "type": "object",
-                            "properties": {"answer": {"type": "string"}},
-                            "required": ["answer"],
-                            "additionalProperties": False,
-                        },
-                    },
-                },
-                "max_tokens": 8,
-                "temperature": 0,
-                "seed": 1,
-            },
-            {
-                "model": SERVED_NAME,
-                "messages": [{"role": "user", "content": "Return {\"ok\": true} as JSON."}],
-                "response_format": {"type": "json_object"},
-                "max_tokens": 4,
-                "temperature": 0,
-                "seed": 1,
-            },
-        ):
+        for payload in _warmup_payloads():
             _post("/v1/chat/completions", payload, timeout=180)
         print(f"[bake] completed in {time.monotonic() - started_at:.2f}s", flush=True)
     finally:
@@ -269,8 +360,8 @@ vllm_image = (
         memory=SERVING_MEMORY_MB,
         volumes={"/models": merged_volume},
         kwargs={
-            "max_model_len": MAX_MODEL_LEN,
-            "max_concurrent_inputs": MAX_CONCURRENT_INPUTS,
+            "server_config": BAKE_SERVER_CONFIG,
+            "serve_command": BAKE_SERVE_COMMAND,
         },
         timeout=20 * 60,
     )
@@ -299,7 +390,7 @@ def _wait_for_vllm(process: subprocess.Popen, timeout_s: float) -> None:
     raise RuntimeError(f"vLLM did not become healthy within {timeout_s}s")
 
 
-def _post(path: str, payload: dict | None = None, timeout: float = 120) -> None:
+def _post(path: str, payload: dict | None = None, timeout: float = 120) -> bytes:
     body = json.dumps(payload).encode() if payload is not None else b""
     req = urllib.request.Request(
         f"{VLLM_BASE}{path}",
@@ -308,7 +399,21 @@ def _post(path: str, payload: dict | None = None, timeout: float = 120) -> None:
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        resp.read()
+        status = getattr(resp, "status", 200)
+        if not 200 <= status < 300:
+            raise RuntimeError(f"POST {path} returned HTTP {status}")
+        raw = resp.read()
+    if payload is not None:
+        if not raw or not raw.strip():
+            raise RuntimeError(f"POST {path} returned an empty response body")
+        if payload.get("stream"):
+            if b"data:" not in raw or b"[DONE]" not in raw:
+                raise RuntimeError(f"POST {path} returned an incomplete SSE stream")
+        else:
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("choices"), list) or not parsed["choices"]:
+                raise RuntimeError(f"POST {path} returned an empty completion response")
+    return raw
 
 
 def _get_json(path: str, timeout: float = 30) -> object:
@@ -344,7 +449,7 @@ def _wait_for_serving_ready(process: subprocess.Popen, timeout_s: float) -> None
             with urllib.request.urlopen(f"{VLLM_BASE}/health", timeout=5) as resp:
                 if resp.status != 200:
                     raise RuntimeError(f"vLLM health returned HTTP {resp.status}")
-            _post(
+            body = _post(
                 "/v1/chat/completions",
                 {
                     "model": SERVED_NAME,
@@ -355,7 +460,14 @@ def _wait_for_serving_ready(process: subprocess.Popen, timeout_s: float) -> None
                 },
                 timeout=30,
             )
+            if isinstance(body, (bytes, bytearray)) and not body.strip():
+                raise RuntimeError("vLLM readiness completion returned an empty response body")
             return
+        except urllib.error.HTTPError as error:
+            if 400 <= error.code < 500:
+                raise
+            last_error = error
+            time.sleep(0.2)
         except (
             json.JSONDecodeError,
             TimeoutError,
@@ -408,65 +520,21 @@ class AmaVllm:
         cmd = build_server_command(MERGED_MODEL_DIR, CUSTOM_CHAT_TEMPLATE, VLLM_PORT, SERVED_NAME)
         print("launching:", " ".join(cmd))
         self.process = subprocess.Popen(cmd)
-        _wait_for_vllm(self.process, timeout_s=10 * 60)
-        # Warm plain, structured-output (JSON schema/object bitmask Triton kernel),
-        # and tool-parser paths inside the snapshot so the first live visitor
-        # does not pay first-request JIT compilation latency.
-        for payload in (
-            {
-                "model": SERVED_NAME,
-                "messages": [{"role": "user", "content": "warmup"}],
-                "max_tokens": 4,
-                "temperature": 0,
-                "seed": 1,
-            },
-            {
-                "model": SERVED_NAME,
-                "messages": [{"role": "user", "content": "Who is Jonathan?"}],
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": "ama_answer",
-                        "strict": True,
-                        "schema": {
-                            "type": "object",
-                            "properties": {"answer": {"type": "string"}},
-                            "required": ["answer"],
-                            "additionalProperties": False,
-                        },
-                    },
-                },
-                "max_tokens": 8,
-                "temperature": 0,
-                "seed": 1,
-            },
-            {
-                "model": SERVED_NAME,
-                "messages": [{"role": "user", "content": "Check Jonathan's site info."}],
-                "tools": [
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": "get_public_site_content",
-                            "description": "Load Jonathan's public portfolio content.",
-                            "parameters": {
-                                "type": "object",
-                                "properties": {},
-                                "additionalProperties": False,
-                            },
-                        },
-                    }
-                ],
-                "tool_choice": "auto",
-                "max_tokens": 16,
-                "temperature": 0,
-                "seed": 1,
-            },
-        ):
-            _post("/v1/chat/completions", payload, timeout=300)
-        # Level 1: weights offload to CPU RAM (snapshottable), meaningless
-        # warmup KV cache is discarded. Level 2 reload_weights is slower E2E.
-        _post("/sleep?level=1", timeout=300)
+        try:
+            _wait_for_vllm(self.process, timeout_s=10 * 60)
+            # Warm plain, structured-output (ama_answer + ama_tool_arguments),
+            # tool-parser, and streaming paths inside the snapshot so the first
+            # live visitor does not pay first-request JIT compilation latency.
+            for payload in _warmup_payloads():
+                _post("/v1/chat/completions", payload, timeout=300)
+            # Level 1: weights offload to CPU RAM (snapshottable), meaningless
+            # warmup KV cache is discarded. Level 2 reload_weights is slower E2E.
+            _post("/sleep?level=1", timeout=300)
+            if _is_vllm_sleeping(_get_json("/is_sleeping", timeout=30)) is not True:
+                raise RuntimeError("vLLM did not enter sleep mode after POST /sleep?level=1")
+        except BaseException:
+            self.stop_vllm()
+            raise
         print("vLLM warmed and sleeping; snapshot will capture this state")
 
     @modal.enter(snap=False)
@@ -475,6 +543,10 @@ class AmaVllm:
         process = getattr(self, "process", None)
         if process is None:
             raise RuntimeError("snapshotted vLLM process is missing")
+        if (return_code := process.poll()) is not None:
+            raise subprocess.CalledProcessError(
+                return_code, getattr(process, "args", ["vllm", "serve"])
+            )
 
         _post("/wake_up", timeout=300)
         _wait_for_serving_ready(process, timeout_s=5 * 60)

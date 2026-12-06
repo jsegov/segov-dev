@@ -37,13 +37,15 @@ def load_model_artifact(model_dir):
     return artifact
 
 
-def server_config(artifact, template_path):
+def base_server_config(
+    *,
+    max_model_len=MAX_MODEL_LEN,
+    max_num_seqs=MAX_CONCURRENT_INPUTS,
+):
     return {
-        "model_artifact_sha256": artifact["artifact_sha256"],
-        "template_sha256": file_hash(template_path),
         "vllm_version": VLLM_VERSION,
-        "max_model_len": MAX_MODEL_LEN,
-        "max_num_seqs": MAX_CONCURRENT_INPUTS,
+        "max_model_len": max_model_len,
+        "max_num_seqs": max_num_seqs,
         "enable_auto_tool_choice": True,
         "tool_call_parser": "qwen3_xml",
         "reasoning_parser": "qwen3",
@@ -56,6 +58,14 @@ def server_config(artifact, template_path):
     }
 
 
+def server_config(artifact, template_path):
+    return {
+        "model_artifact_sha256": artifact["artifact_sha256"],
+        "template_sha256": file_hash(template_path),
+        **base_server_config(),
+    }
+
+
 def model_alias(artifact):
     return "ama-artifact-" + artifact["artifact_sha256"]
 
@@ -64,18 +74,17 @@ def server_alias(config):
     return "ama-serving-" + digest(config)
 
 
-def build_server_command(model_dir, template_path, port=8000, served_name="ama"):
-    """Build flags from the same verified configuration advertised by the server."""
-    artifact = load_model_artifact(model_dir)
-    config = server_config(artifact, template_path)
+def build_vllm_serve_args(config, model_dir, template_path, port=8000, served_names=("ama",)):
+    """Build vLLM serve argv from a verified server config dictionary."""
+    names = (served_names,) if isinstance(served_names, str) else tuple(served_names)
+    if not names:
+        raise ValueError("at least one served model name is required")
     command = [
         "vllm",
         "serve",
         str(model_dir),
         "--served-model-name",
-        model_alias(artifact),
-        served_name,
-        server_alias(config),
+        *names,
         "--max-model-len",
         str(config["max_model_len"]),
         "--max-num-seqs",
@@ -97,12 +106,25 @@ def build_server_command(model_dir, template_path, port=8000, served_name="ama")
         "--port",
         str(port),
     ]
-    for key, flag in {
-        "enable_auto_tool_choice": "--enable-auto-tool-choice",
-        "language_model_only": "--language-model-only",
-        "force_include_usage": "--enable-force-include-usage",
-        "enable_sleep_mode": "--enable-sleep-mode",
-    }.items():
+    for key, flag in (
+        ("enable_auto_tool_choice", "--enable-auto-tool-choice"),
+        ("language_model_only", "--language-model-only"),
+        ("force_include_usage", "--enable-force-include-usage"),
+        ("enable_sleep_mode", "--enable-sleep-mode"),
+    ):
         if config[key]:
             command.append(flag)
     return command
+
+
+def build_server_command(model_dir, template_path, port=8000, served_name="ama"):
+    """Build flags from the same verified configuration advertised by the server."""
+    artifact = load_model_artifact(model_dir)
+    config = server_config(artifact, template_path)
+    return build_vllm_serve_args(
+        config,
+        model_dir,
+        template_path,
+        port=port,
+        served_names=(model_alias(artifact), served_name, server_alias(config)),
+    )

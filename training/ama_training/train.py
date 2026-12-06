@@ -83,6 +83,7 @@ DEFAULT_HYPERPARAMS = {
     "lora_rank": 32,
     "eval_every": 5,
     "save_every": 10,
+    "ttl_seconds": None,
 }
 
 
@@ -156,24 +157,55 @@ def saved_run_checkpoint(preset_name, log_path):
 def resolve_config(argv: list[str], *, candidate_id=None, registry_path=None, resume=False):
     preset_name = "qwen3.5-4b"
     warm_start = True
+    warm_start_explicit = False
     warm_start_from = None
+    argv_registry = None
+    seen_options: set[str] = set()
     overrides = []
     for arg in argv:
-        if arg.startswith("preset="):
-            preset_name = arg.split("=", 1)[1]
-        elif arg.startswith("warm_start="):
-            warm_start = arg.split("=", 1)[1].lower() not in {"false", "0", "no"}
-        elif arg.startswith("warm_start_from="):
-            warm_start_from = arg.split("=", 1)[1]
+        key, sep, value = arg.partition("=")
+        if sep and key in {"preset", "warm_start", "warm_start_from", "registry"}:
+            if key in seen_options:
+                raise ValueError(f"duplicate {key}= option")
+            seen_options.add(key)
+            if key == "preset":
+                preset_name = value
+            elif key == "warm_start":
+                warm_start_explicit = True
+                lowered = value.lower()
+                if lowered in {"true", "1", "yes"}:
+                    warm_start = True
+                elif lowered in {"false", "0", "no"}:
+                    warm_start = False
+                else:
+                    raise ValueError(
+                        f"invalid warm_start value {value!r}; expected true/false/1/0/yes/no"
+                    )
+            elif key == "warm_start_from":
+                if not value.strip():
+                    raise ValueError("warm_start_from= cannot be empty")
+                warm_start_from = value
+            elif key == "registry":
+                if not value.strip():
+                    raise ValueError("registry= cannot be empty")
+                argv_registry = value
         else:
             overrides.append(arg)
+    if argv_registry is not None:
+        if registry_path is not None:
+            raise ValueError("duplicate registry= option")
+        registry_path = argv_registry
+    if warm_start_explicit and not warm_start and warm_start_from is not None:
+        raise ValueError("conflicting warm_start=false and warm_start_from= options")
     if preset_name not in PRESETS:
         raise ValueError(f"unknown preset {preset_name!r}")
     # Resolve paths and explicit overrides before consulting any mutable pointer.
     config = build_blueprint(preset_name, warm_start_from).apply_from_argv(overrides).make()
     explicit_checkpoint = warm_start_from is not None or any(
-        arg.partition("=")[0] == "load_checkpoint_path" for arg in overrides
+        arg.partition("=")[0] == "load_checkpoint_path" and "=" in arg for arg in overrides
     )
+    if warm_start_explicit and not warm_start and config.load_checkpoint_path is not None:
+        raise ValueError("conflicting warm_start=false and load_checkpoint_path= options")
     bound, checkpoint = False, None
     if candidate_id is not None:
         selected = registered_candidate(candidate_id, registry_path or CHECKPOINT_REGISTRY)
@@ -200,11 +232,24 @@ def resolve_config(argv: list[str], *, candidate_id=None, registry_path=None, re
 
 
 def main(argv: list[str]) -> None:
-    preset_name, config = resolve_config(argv, resume=True)
+    registry_path = None
+    args = []
+    for arg in argv:
+        key, sep, value = arg.partition("=")
+        if sep and key == "registry":
+            if registry_path is not None:
+                raise ValueError("duplicate registry= option")
+            if not value.strip():
+                raise ValueError("registry= cannot be empty")
+            registry_path = value
+        else:
+            args.append(arg)
+    effective_registry = registry_path or CHECKPOINT_REGISTRY
+    preset_name, config = resolve_config(args, registry_path=effective_registry, resume=True)
     # Resolve overrides once; validate all rows, render every train/selection datum before network work.
     preflight = run_preflight(config)
     resolve_parent(
-        config.load_checkpoint_path, preset_name, preflight, load_registry(CHECKPOINT_REGISTRY)
+        config.load_checkpoint_path, preset_name, preflight, load_registry(effective_registry)
     )
     log_path = Path(config.log_path)
     prior = log_path / "preflight.json"
@@ -235,7 +280,7 @@ def main(argv: list[str]) -> None:
     )
     asyncio.run(train.main(config))
     candidates = register_checkpoints(
-        preset_name, config.log_path, preflight, config.load_checkpoint_path, CHECKPOINT_REGISTRY
+        preset_name, config.log_path, preflight, config.load_checkpoint_path, effective_registry
     )
     print(
         f"Recorded {len(candidates)} checkpoint candidates; deployable pointer requires release checks."

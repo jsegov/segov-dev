@@ -103,8 +103,7 @@ const PERSONAL_CONTEXT_DESCRIPTION =
 // retrieval information and can turn a forced call into a long generation.
 const lookupInputSchema = z.object({})
 const contextSearchInputSchema = z.object({
-  query: z.string().min(1),
-  reason: z.string().optional(),
+  query: z.string().min(1).max(2000),
 })
 
 export const AMA_TOOL_DECLARATIONS = [
@@ -423,12 +422,14 @@ export function createAmaAgent(options: CreateAmaAgentOptions = {}) {
   const modelConfig = options.modelConfig ?? getAmaModelConfig()
   const resolvedModel = resolveAmaLanguageModel(modelConfig, AMA_TOOL_DECLARATIONS)
   const model = modelConfig.inference ? withAmaInferenceReliability(resolvedModel) : resolvedModel
-  const answerModel = modelConfig.inference ? withAmaStructuredAnswer(model) : undefined
+  const answerModel = modelConfig.inference
+    ? withAmaInferenceReliability(withAmaStructuredAnswer(resolvedModel))
+    : undefined
   const retrievalModels = modelConfig.inference
     ? new Map(
         AMA_TOOL_DECLARATIONS.map((declaration) => [
           declaration.name,
-          withAmaStructuredToolCall(model, declaration),
+          withAmaInferenceReliability(withAmaStructuredToolCall(resolvedModel, declaration)),
         ]),
       )
     : undefined

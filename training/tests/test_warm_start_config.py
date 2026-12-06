@@ -145,6 +145,7 @@ def test_candidate_score_and_sample_reuse_original_arguments_after_registration(
     sample.main([*bindings, f"output={smoke_path}", "prompt_version=all", *runs.args[name]])
     nll, smoke = read(nll_path, "ama_nll"), read(smoke_path, "ama_smoke")
     assert nll["nll"] == pytest.approx(1.25)
+    assert "bpb" in nll and nll["bpb"] > 0
     assert nll["partition"] == partition
     assert nll["training_config_sha256"] == selected["training_config_sha256"]
     assert smoke["training_config_sha256"] == selected["training_config_sha256"]
@@ -236,3 +237,271 @@ def test_resume_rejects_missing_or_inconsistent_run_provenance(warm_runs, damage
     with pytest.raises(ValueError, match=f"existing run has {damage} provenance"):
         train.main(runs.args["child"])
     assert len(runs.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "bad_args,match",
+    [
+        (["preset=qwen3.5-4b", "preset=qwen3.5-4b"], "duplicate preset"),
+        (["warm_start=true", "warm_start=false"], "duplicate warm_start"),
+        (["warm_start_from=a", "warm_start_from=b"], "duplicate warm_start_from"),
+        (["registry=a.json", "registry=b.json"], "duplicate registry"),
+        (["warm_start=maybe"], "invalid warm_start"),
+        (["warm_start=false", "warm_start_from=tinker://x/weights/1"], "conflicting"),
+        (["warm_start_from="], "cannot be empty"),
+        (["registry="], "cannot be empty"),
+    ],
+)
+def test_train_cli_rejects_duplicate_invalid_and_conflicting_options(bad_args, match):
+    with pytest.raises(ValueError, match=match):
+        train.resolve_config(bad_args)
+
+
+def test_train_main_accepts_explicit_registry_option(verified_export, tmp_path, monkeypatch):
+    root = verified_export
+    make_split(root / "dataset-manifest.json", root / "split-manifest.json")
+    custom_registry = tmp_path / "custom-registry.json"
+    default_registry = tmp_path / "unused-default.json"
+    monkeypatch.setattr(train, "CHECKPOINT_REGISTRY", default_registry)
+
+    async def train_without_network(config):
+        path = tmp_path / "run" / "checkpoints.jsonl"
+        path.write_text(
+            json.dumps(
+                {
+                    "name": "final",
+                    "epoch": 3,
+                    "batch": 0,
+                    "state_path": "tinker://run/weights/final",
+                    "sampler_path": "tinker://run/sampler_weights/final",
+                }
+            )
+            + "\n"
+        )
+
+    monkeypatch.setattr(train.train, "main", train_without_network)
+    train.main(
+        [
+            "preset=qwen3.5-4b",
+            f"registry={custom_registry}",
+            f"log_path={tmp_path / 'run'}",
+            f"dataset_builder.file_path={root / 'ama-traces-qwen.jsonl'}",
+            f"dataset_builder.manifest_path={root / 'prompt-manifest.json'}",
+            f"dataset_builder.dataset_manifest_path={root / 'dataset-manifest.json'}",
+            f"dataset_builder.split_manifest_path={root / 'split-manifest.json'}",
+        ]
+    )
+    assert custom_registry.exists()
+    assert not default_registry.exists()
+    assert len(load_registry(custom_registry)["candidates"]) == 1
+
+
+def test_warm_start_rejects_lora_rank_and_renderer_name_mismatch_in_train_validate_and_lineage(
+    warm_runs, tmp_path
+):
+    from ama_training.registry import verify_candidate_lineage
+
+    runs = warm_runs
+    # lora_rank mismatch rejected in both train.main and validate.main before network work.
+    with pytest.raises(ValueError, match="lora_rank"):
+        train.main([*runs.args["next"], "lora_rank=16"])
+    assert len(runs.calls) == 2
+
+    out = tmp_path / "bad-validate.json"
+    with pytest.raises(ValueError, match="lora_rank"):
+        validate.main(
+            [*runs.args["next"], f"registry={runs.registry}", "lora_rank=16", f"output={out}"]
+        )
+    assert not out.exists()
+
+    # renderer_name mismatch rejected in both train.main and validate.main before network work.
+    renderer_override = [
+        "renderer_name=qwen3_5",
+        "dataset_builder.common_config.renderer_name=qwen3_5",
+    ]
+    with pytest.raises(ValueError, match="renderer_name"):
+        train.main([*runs.args["next"], *renderer_override])
+    assert len(runs.calls) == 2
+    with pytest.raises(ValueError, match="renderer_name"):
+        validate.main([*runs.args["next"], f"registry={runs.registry}", *renderer_override])
+
+    # verify_candidate_lineage enforces lora_rank and renderer_name on candidate dicts.
+    reg = load_registry(runs.registry)
+    child = reg["candidates"][runs.candidates["child"]["candidate_id"]]
+    bad_rank = seal({**{k: v for k, v in child.items() if k != "artifact_sha256"}, "lora_rank": 16})
+    with pytest.raises(ValueError, match="lora_rank"):
+        verify_candidate_lineage(bad_rank, reg)
+    bad_renderer = seal(
+        {
+            **{k: v for k, v in child.items() if k != "artifact_sha256"},
+            "renderer_name": "qwen3_5",
+        }
+    )
+    with pytest.raises(ValueError, match="renderer_name"):
+        verify_candidate_lineage(bad_renderer, reg)
+
+
+def test_validate_checks_explicit_log_path_preflight_and_ignores_default_log_dir(
+    warm_runs, tmp_path
+):
+    runs = warm_runs
+    # Existing explicit log_path with changed hyperparameter must fail parity check.
+    bad_out = tmp_path / "mismatch.json"
+    with pytest.raises(ValueError, match="different or missing provenance"):
+        validate.main(
+            [
+                *runs.args["child"],
+                f"registry={runs.registry}",
+                "learning_rate=1e-5",
+                f"output={bad_out}",
+            ]
+        )
+    assert not bad_out.exists()
+
+    # Without explicit log_path=, validate does not resume from any old default log directory.
+    no_log_args = [arg for arg in runs.args["next"] if not arg.startswith("log_path=")]
+    report = validate.main([*no_log_args, f"registry={runs.registry}"])
+    assert report["training_config"]["load_checkpoint_path"] == runs.candidates["child"]["state_path"]
+
+
+def test_score_dry_run_validates_final_before_claim_without_tinker_or_output(
+    warm_runs, tmp_path, monkeypatch
+):
+    runs = warm_runs
+    selected = runs.candidates["child"]
+    decision = seal(
+        {
+            "schema_version": 1,
+            "kind": "ama_selection_decision",
+            "policy": {
+                "final_dataset_sha256": selected["evaluation_datasets"]["final_dataset_sha256"]
+            },
+            "winner": {"candidate_id": selected["candidate_id"]},
+        }
+    )
+    decision_path = tmp_path / "decision.json"
+    write(decision_path, decision)
+    with transaction(runs.registry) as registry:
+        registry["decisions"][decision["policy"]["final_dataset_sha256"]] = {
+            "status": "locked",
+            "decision": decision,
+        }
+
+    def no_service():
+        pytest.fail("dry_run must never create a Tinker ServiceClient")
+
+    monkeypatch.setattr(tinker, "ServiceClient", no_service)
+
+    # Pre-claim dry_run succeeds on locked state without output= or final_attempt=.
+    result = score.main(
+        [
+            f"candidate={selected['candidate_id']}",
+            "partition=final",
+            f"decision={decision_path}",
+            f"registry={runs.registry}",
+            "dry_run=true",
+            *runs.args["child"],
+        ]
+    )
+    assert result["dry_run"] is True
+    assert result["partition"] == "final"
+    assert result["examples"] == 2
+    assert result["selection_decision_sha256"] == decision["artifact_sha256"]
+
+    # Even if output= is passed with dry_run=true, it must not be written.
+    unwritten = tmp_path / "should-not-exist.json"
+    score.main(
+        [
+            f"candidate={selected['candidate_id']}",
+            "partition=final",
+            f"decision={decision_path}",
+            f"registry={runs.registry}",
+            f"output={unwritten}",
+            "dry_run=1",
+            *runs.args["child"],
+        ]
+    )
+    assert not unwritten.exists()
+
+    # Non-dry-run still rejects locked (unclaimed) state.
+    with pytest.raises(ValueError, match="locked winner"):
+        score.main(
+            [
+                f"candidate={selected['candidate_id']}",
+                "partition=final",
+                f"decision={decision_path}",
+                f"registry={runs.registry}",
+                f"output={unwritten}",
+                "dry_run=false",
+                *runs.args["child"],
+            ]
+        )
+
+    # Dry-run rejects final_failed state.
+    with transaction(runs.registry) as registry:
+        registry["decisions"][decision["policy"]["final_dataset_sha256"]]["status"] = "final_failed"
+    with pytest.raises(ValueError, match="locked winner"):
+        score.main(
+            [
+                f"candidate={selected['candidate_id']}",
+                "partition=final",
+                f"decision={decision_path}",
+                f"registry={runs.registry}",
+                "dry_run=true",
+                *runs.args["child"],
+            ]
+        )
+
+    # Dry-run validates every final conversation (shifted datum weights must be finite and positive).
+    with transaction(runs.registry) as registry:
+        registry["decisions"][decision["policy"]["final_dataset_sha256"]]["status"] = "locked"
+    _, child_config = train.resolve_config(
+        runs.args["child"], candidate_id=selected["candidate_id"], registry_path=runs.registry
+    )
+    import asyncio
+
+    builder_cls = type(child_config.dataset_builder)
+    real_to_datum = builder_cls.to_datum
+    final_prompts = {
+        conversation[-2]["content"]
+        for _, part, conversation in child_config.dataset_builder.conversations_with_metadata()
+        if part == "final"
+    }
+
+    def zero_weight_final_datum(self, conversation):
+        datum = real_to_datum(self, conversation)
+        if conversation[-2]["content"] in final_prompts:
+            datum.loss_fn_inputs["weights"] = tinker.TensorData(
+                data=[0.0] * len(datum.loss_fn_inputs["weights"].data),
+                dtype="float32",
+                shape=[len(datum.loss_fn_inputs["weights"].data)],
+            )
+        return datum
+
+    monkeypatch.setattr(builder_cls, "to_datum", zero_weight_final_datum)
+    with pytest.raises(ValueError, match="frozen final shifted datum has no finite positive targets"):
+        asyncio.run(
+            score.run(
+                selected["candidate_id"],
+                child_config,
+                partition="final",
+                decision_path=decision_path,
+                registry_path=runs.registry,
+                dry_run=True,
+            )
+        )
+
+    # Strict boolean parsing & duplicate key checks on score.py CLI.
+    with pytest.raises(ValueError, match="invalid dry_run"):
+        score.main(
+            [f"candidate={selected['candidate_id']}", "dry_run=yes", *runs.args["child"]]
+        )
+    with pytest.raises(ValueError, match="duplicate partition"):
+        score.main(
+            [
+                f"candidate={selected['candidate_id']}",
+                "partition=selection",
+                "partition=final",
+                "dry_run=true",
+            ]
+        )
