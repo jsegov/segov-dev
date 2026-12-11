@@ -1080,4 +1080,229 @@ describe('AMA agent retrieval loop', () => {
       expect(stepReminderLines(callIndex)).toHaveLength(toolResults(callIndex).length > 0 ? 1 : 0)
     }
   })
+
+  it.each(['generate', 'stream'] as const)(
+    'short-circuits forced 0-arg lookups on the inference path with zero LLM calls and valid response metadata (%s)',
+    async (mode) => {
+      const answerJson = '{"answer":"I studied computer science."}'
+      mockModel = new MockLanguageModelV3({
+        modelId: 'ama-ft-checkpoint',
+        doGenerate: async () => createAnswer(answerJson),
+        doStream: async () => ({
+          stream: new ReadableStream({
+            start(controller) {
+              controller.enqueue({ type: 'stream-start', warnings: [] })
+              controller.enqueue({
+                type: 'response-metadata',
+                id: 'answer-1',
+                timestamp: new Date(),
+                modelId: 'ama-ft-checkpoint',
+              })
+              controller.enqueue({ type: 'text-start', id: 'answer' })
+              controller.enqueue({ type: 'text-delta', id: 'answer', delta: answerJson })
+              controller.enqueue({ type: 'text-end', id: 'answer' })
+              controller.enqueue({
+                type: 'finish',
+                finishReason: { unified: 'stop', raw: 'stop' },
+                usage,
+              })
+              controller.close()
+            },
+          }),
+        }),
+      })
+      const getPublicSiteContent = vi.fn(async () => publicContent())
+      const getResumeContext = vi.fn(async () => ({
+        available: true,
+        source: 'blob' as const,
+        content: 'B.S. in Computer Science.',
+      }))
+      const { createAmaAgent } = await import('@/lib/ama-agent')
+      const agent = createAmaAgent({
+        modelConfig: {
+          model: 'ama-ft-checkpoint',
+          inference: { baseURL: 'https://inference.example.test/v1' },
+        },
+        getPublicSiteContent,
+        getResumeContext,
+      })
+
+      let text: string
+      let steps: Awaited<ReturnType<typeof agent.generate>>['steps']
+      let totalUsage: Awaited<ReturnType<typeof agent.generate>>['totalUsage']
+      if (mode === 'generate') {
+        const result = await agent.generate({ prompt: 'Where did you study?' })
+        text = result.text
+        steps = result.steps
+        totalUsage = result.totalUsage
+      } else {
+        const result = await agent.stream({ prompt: 'Where did you study?' })
+        await result.consumeStream()
+        text = await result.text
+        steps = await result.steps
+        totalUsage = await result.totalUsage
+      }
+
+      expect(text).toBe('I studied computer science.')
+      expect(getPublicSiteContent).toHaveBeenCalledTimes(1)
+      expect(getResumeContext).toHaveBeenCalledTimes(1)
+      // Only the final structured answer invokes the underlying LLM; both forced 0-arg lookups short-circuit.
+      expect(
+        mode === 'generate' ? mockModel.doGenerateCalls : mockModel.doStreamCalls,
+      ).toHaveLength(1)
+      expect(steps).toHaveLength(3)
+      expect(steps[0]?.toolCalls[0]).toMatchObject({
+        toolName: 'get_public_site_content',
+        input: {},
+        providerMetadata: {
+          amaStructuredToolCall: {
+            rawJson: '{}',
+            finishReason: { unified: 'tool-calls', raw: 'tool_calls' },
+            shortCircuited: true,
+          },
+        },
+      })
+      expect(steps[1]?.toolCalls[0]).toMatchObject({
+        toolName: 'get_resume',
+        input: {},
+        providerMetadata: {
+          amaStructuredToolCall: {
+            rawJson: '{}',
+            finishReason: { unified: 'tool-calls', raw: 'tool_calls' },
+            shortCircuited: true,
+          },
+        },
+      })
+      for (const step of steps) {
+        expect(step.response.modelId).toBe('ama-ft-checkpoint')
+      }
+      expect(steps[0]?.usage).toMatchObject({ inputTokens: 0, outputTokens: 0, totalTokens: 0 })
+      expect(steps[1]?.usage).toMatchObject({ inputTokens: 0, outputTokens: 0, totalTokens: 0 })
+      expect(totalUsage).toMatchObject({ inputTokens: 1, outputTokens: 1, totalTokens: 2 })
+    },
+  )
+
+  it.each(['generate', 'stream'] as const)(
+    'retries empty structured search queries and empty structured answers once on the inference path (%s)',
+    async (mode) => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const payloads = [
+        '{"query":"   "}',
+        '{"query":"side project offline sync"}',
+        '{"answer":""}',
+        '{"answer":"I use a local queue for offline sync."}',
+      ]
+      let callIndex = 0
+      const makeStream = (rawJson: string) => ({
+        stream: new ReadableStream({
+          start(controller) {
+            controller.enqueue({ type: 'stream-start', warnings: [] })
+            controller.enqueue({
+              type: 'response-metadata',
+              id: `resp-${callIndex}`,
+              timestamp: new Date(),
+              modelId: 'ama-ft-checkpoint',
+            })
+            controller.enqueue({ type: 'text-start', id: 'out' })
+            controller.enqueue({ type: 'text-delta', id: 'out', delta: rawJson })
+            controller.enqueue({ type: 'text-end', id: 'out' })
+            controller.enqueue({
+              type: 'finish',
+              finishReason: { unified: 'stop', raw: 'stop' },
+              usage,
+            })
+            controller.close()
+          },
+        }),
+      })
+      mockModel = new MockLanguageModelV3({
+        modelId: 'ama-ft-checkpoint',
+        doGenerate: async () => createAnswer(payloads[callIndex++]!),
+        doStream: async () => makeStream(payloads[callIndex++]!),
+      })
+      const searchPersonalContext = vi.fn(async (query: string) => ({
+        available: true,
+        source: 'blob' as const,
+        query,
+        matches: [],
+        content: 'Offline edits are buffered in a local queue.',
+      }))
+      const { createAmaAgent } = await import('@/lib/ama-agent')
+      const agent = createAmaAgent({
+        modelConfig: {
+          model: 'ama-ft-checkpoint',
+          inference: { baseURL: 'https://inference.example.test/v1' },
+        },
+        searchPersonalContext,
+      })
+
+      let text: string
+      if (mode === 'generate') {
+        const result = await agent.generate({
+          prompt: 'How does your side project work without internet?',
+        })
+        text = result.text
+      } else {
+        const result = await agent.stream({
+          prompt: 'How does your side project work without internet?',
+        })
+        await result.consumeStream()
+        text = await result.text
+      }
+
+      expect(text).toBe('I use a local queue for offline sync.')
+      expect(searchPersonalContext).toHaveBeenCalledExactlyOnceWith('side project offline sync')
+      expect(callIndex).toBe(4)
+      expect(
+        mode === 'generate' ? mockModel.doGenerateCalls : mockModel.doStreamCalls,
+      ).toHaveLength(4)
+    },
+  )
+
+  it('does not retry malformed structured tool arguments or malformed structured answers on the inference path', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    mockModel = new MockLanguageModelV3({
+      modelId: 'ama-ft-checkpoint',
+      doGenerate: async () => createAnswer('{"query":"unfinished'),
+    })
+    const { createAmaAgent } = await import('@/lib/ama-agent')
+    const agent = createAmaAgent({
+      modelConfig: {
+        model: 'ama-ft-checkpoint',
+        inference: { baseURL: 'https://inference.example.test/v1' },
+      },
+    })
+
+    await expect(
+      agent.generate({ prompt: 'How did you build your side project?' }),
+    ).rejects.toMatchObject({
+      name: 'AmaStructuredToolCallError',
+      message: 'AMA_ERROR:provider_response',
+    })
+    expect(mockModel.doGenerateCalls).toHaveLength(1)
+
+    let answerAttempt = 0
+    mockModel = new MockLanguageModelV3({
+      modelId: 'ama-ft-checkpoint',
+      doGenerate: async () => {
+        answerAttempt += 1
+        return createAnswer('not JSON')
+      },
+    })
+    const answerAgent = createAmaAgent({
+      modelConfig: {
+        model: 'ama-ft-checkpoint',
+        inference: { baseURL: 'https://inference.example.test/v1' },
+      },
+      getPublicSiteContent: async () => publicContent(),
+    })
+
+    await expect(
+      answerAgent.generate({ prompt: 'List your side projects.' }),
+    ).rejects.toMatchObject({
+      name: 'AmaStructuredAnswerError',
+      message: 'AMA_ERROR:provider_response',
+    })
+    expect(answerAttempt).toBe(1)
+  })
 })

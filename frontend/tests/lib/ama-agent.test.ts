@@ -144,6 +144,18 @@ describe('createAmaAgent', () => {
     expect(AMA_PROMPT_MANIFEST.tools.map((declaration) => declaration.name)).toEqual(
       Object.keys(tools),
     )
+    for (const searchToolName of ['search_work_context', 'search_personal_context']) {
+      const declaration = AMA_PROMPT_MANIFEST.tools.find((tool) => tool.name === searchToolName)
+      expect(declaration?.inputSchema).toMatchObject({
+        type: 'object',
+        properties: { query: { type: 'string', minLength: 1, maxLength: 2000 } },
+        required: ['query'],
+        additionalProperties: false,
+      })
+      expect(
+        (declaration?.inputSchema?.properties as Record<string, unknown>)?.reason,
+      ).toBeUndefined()
+    }
     expect(AMA_PROMPT_MANIFEST.callSettings).toEqual({ maxOutputTokens: 1536 })
     expect(() => JSON.stringify(AMA_PROMPT_MANIFEST)).not.toThrow()
     expect(AMA_SYSTEM_PROMPT_VERSION).toMatch(/^[a-f0-9]{64}$/)

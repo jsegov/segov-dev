@@ -17,6 +17,7 @@ never prints credentials::
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import socket
@@ -30,6 +31,7 @@ from typing import Any
 DEFAULT_TIMEOUT_SECONDS = 10 * 60
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 15
 DEFAULT_RETRY_DELAY_SECONDS = 0.5
+RETRYABLE_HTTP_STATUSES = frozenset({502, 503, 504})
 
 
 class ModalPrimeError(RuntimeError):
@@ -69,12 +71,16 @@ def _completion_content(payload: object) -> str:
     return content.strip() if isinstance(content, str) else ""
 
 
-def _is_timeout(error: BaseException) -> bool:
-    if isinstance(error, (TimeoutError, socket.timeout)):
-        return True
-    return isinstance(error, urllib.error.URLError) and isinstance(
-        error.reason, (TimeoutError, socket.timeout)
+def _is_retryable_network_error(error: BaseException) -> bool:
+    retryable_types = (
+        TimeoutError,
+        socket.timeout,
+        http.client.RemoteDisconnected,
+        ConnectionResetError,
     )
+    if isinstance(error, retryable_types):
+        return True
+    return isinstance(error, urllib.error.URLError) and isinstance(error.reason, retryable_types)
 
 
 def prime_modal_endpoint(
@@ -91,8 +97,9 @@ def prime_modal_endpoint(
 ) -> int:
     """Retry Modal's startup states until a real completion succeeds.
 
-    Returns the number of HTTP attempts. HTTP 503 and client-side timeouts are
-    retryable because both can occur while a scale-to-zero worker is starting.
+    Returns the number of HTTP attempts. HTTP 502/503/504, client-side timeouts,
+    and transient connection drops (RemoteDisconnected / ConnectionResetError) are
+    retryable because they can occur while a scale-to-zero worker is starting.
     Authentication, configuration, and other HTTP/network failures stop
     immediately so a bad deployment cannot masquerade as a long cold start.
     """
@@ -128,13 +135,15 @@ def prime_modal_endpoint(
     deadline = started_at + timeout_seconds
     attempts = 0
     last_startup_error: BaseException | None = None
+    base_delay = max(retry_delay_seconds, 0.0)
+    max_delay = max(base_delay, 2.0)
 
     while (remaining := deadline - monotonic()) > 0:
         attempts += 1
         try:
             with urlopen(request, timeout=min(request_timeout_seconds, remaining)) as response:
                 if response.status != 200:
-                    if response.status == 503:
+                    if response.status in RETRYABLE_HTTP_STATUSES:
                         raise urllib.error.HTTPError(
                             endpoint, response.status, "warming", response.headers, None
                         )
@@ -151,19 +160,26 @@ def prime_modal_endpoint(
                 )
             return attempts
         except urllib.error.HTTPError as error:
-            if error.code != 503:
+            if error.code not in RETRYABLE_HTTP_STATUSES:
                 raise ModalPrimeError(
                     f"inference endpoint returned terminal HTTP {error.code}"
                 ) from error
             last_startup_error = error
-        except (TimeoutError, socket.timeout, urllib.error.URLError) as error:
-            if not _is_timeout(error):
+        except (
+            TimeoutError,
+            socket.timeout,
+            http.client.RemoteDisconnected,
+            ConnectionResetError,
+            urllib.error.URLError,
+        ) as error:
+            if not _is_retryable_network_error(error):
                 raise ModalPrimeError("inference endpoint network request failed") from error
             last_startup_error = error
 
         remaining = deadline - monotonic()
         if remaining > 0:
-            sleep(min(max(retry_delay_seconds, 0), remaining))
+            delay = min(base_delay * (2 ** min(attempts - 1, 16)), max_delay)
+            sleep(min(delay, remaining))
 
     elapsed = monotonic() - started_at
     raise ModalPrimeError(

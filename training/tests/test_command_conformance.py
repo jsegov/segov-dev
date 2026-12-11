@@ -156,7 +156,11 @@ def validation_setup(monkeypatch, invalid_last=False):
     ]
     preview_read = Mock(return_value=rows)
     builder = SimpleNamespace(conversations_with_metadata=preview_read)
-    config = SimpleNamespace(dataset_builder=builder)
+    config = SimpleNamespace(
+        dataset_builder=builder,
+        load_checkpoint_path=None,
+        log_path="/tmp/nonexistent-ama-validate-log",
+    )
     resolve = Mock(return_value=("preset", config))
     checked = []
     report = {
@@ -164,21 +168,21 @@ def validation_setup(monkeypatch, invalid_last=False):
         "rendered_rows": 5,
         "counts": {"train": 4, "selection": 1, "final": 1},
         "max_tokens": 17,
+        "training_config": {"load_checkpoint_path": None},
         "artifact_sha256": "a" * 64,
     }
 
-    def preflight(actual_config, output):
+    def preflight(actual_config):
         assert actual_config is config
         for index, _ in enumerate(rows):
             checked.append(index)
             if invalid_last and index == len(rows) - 1:
                 raise ValueError("invalid final row in full preflight")
-        if output:
-            Path(output).write_text(json.dumps(report))
         return report
 
     monkeypatch.setattr(validate, "resolve_config", resolve)
     monkeypatch.setattr(validate, "run_preflight", preflight)
+    monkeypatch.setattr(validate, "load_registry", lambda *_: {"candidates": {}})
     return resolve, preview_read, checked, report
 
 
@@ -190,7 +194,11 @@ def test_preview_limit_does_not_reduce_full_validation_or_saved_evidence(
     report = validate.main(["preset=qwen3.5-4b", "limit=1", f"output={output}"])
     assert checked == list(range(6))
     assert report == expected == json.loads(output.read_text())
-    resolve.assert_called_once_with(["preset=qwen3.5-4b"], resume=True)
+    resolve.assert_called_once_with(
+        ["preset=qwen3.5-4b"],
+        registry_path=validate.train_module.CHECKPOINT_REGISTRY,
+        resume=False,
+    )
     preview_read.assert_called_once()
     stdout = capsys.readouterr().out
     previews = [
@@ -201,6 +209,18 @@ def test_preview_limit_does_not_reduce_full_validation_or_saved_evidence(
     assert len(previews) == 1 and previews[0]["partition"] == "selection"
     assert "PRIVATE_MESSAGE" not in stdout
     assert "Validated 6 rows" in stdout
+
+
+def test_validate_passes_resume_true_only_for_explicit_log_path_and_forwards_registry(
+    monkeypatch, tmp_path
+):
+    resolve, _, _, _ = validation_setup(monkeypatch)
+    reg = str(tmp_path / "reg.json")
+    log_dir = str(tmp_path / "run-logs")
+    validate.main(["preset=qwen3.5-4b", f"registry={reg}", f"log_path={log_dir}"])
+    resolve.assert_called_once_with(
+        ["preset=qwen3.5-4b", f"log_path={log_dir}"], registry_path=reg, resume=True
+    )
 
 
 def test_validation_rejects_errors_beyond_the_preview_limit(monkeypatch, capsys):
@@ -238,6 +258,8 @@ def test_preview_limit_bounds_and_duplicate_options():
     assert validate.parse_preview_limit("100") == 100
     with pytest.raises(ValueError, match="duplicate limit"):
         validate.main(["limit=1", "limit=2"])
+    with pytest.raises(ValueError, match="duplicate registry"):
+        validate.main(["registry=a.json", "registry=b.json"])
     with pytest.raises(ValueError, match="duplicate prompt_version"):
         sample.main(
             ["candidate=id", "output=report.json", "prompt_version=v1", "prompt_version=all"]

@@ -20,6 +20,26 @@ type AmaFinishPart = Extract<AmaStreamPart, { type: 'finish' }>
 const DEFAULT_EMPTY_COMPLETION_RETRIES = 1
 const EMPTY_COMPLETION_ERROR_MESSAGE =
   'The inference model returned an empty completion after a semantic retry.'
+const RETRYABLE_EMPTY_STRUCTURED_OUTPUT_SYMBOL = Symbol.for(
+  'segov.ama.retryableEmptyStructuredOutput',
+)
+
+interface RetryableEmptyStructuredOutputError extends Error {
+  [RETRYABLE_EMPTY_STRUCTURED_OUTPUT_SYMBOL]?: true
+}
+
+export function markRetryableEmptyStructuredOutputError<T extends Error>(error: T): T {
+  ;(error as RetryableEmptyStructuredOutputError)[RETRYABLE_EMPTY_STRUCTURED_OUTPUT_SYMBOL] = true
+  return error
+}
+
+export function isRetryableEmptyStructuredOutputError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error as RetryableEmptyStructuredOutputError)[RETRYABLE_EMPTY_STRUCTURED_OUTPUT_SYMBOL] ===
+      true
+  )
+}
 
 function hasGeneratedContent(part: AmaGenerateContent): boolean {
   if (part.type === 'reasoning') {
@@ -75,9 +95,36 @@ export function createAmaEmptyCompletionRetryMiddleware(
   return {
     specificationVersion: 'v3',
     wrapGenerate: async ({ doGenerate, model }) => {
-      let result = await doGenerate()
-
       for (let attempt = 0; ; attempt += 1) {
+        let result: Awaited<ReturnType<typeof doGenerate>>
+        try {
+          result = await doGenerate()
+        } catch (error) {
+          if (!isRetryableEmptyStructuredOutputError(error)) {
+            throw error
+          }
+
+          if (attempt >= maxRetries) {
+            logEmptyCompletion({
+              model,
+              attempt: attempt + 1,
+              exhausted: true,
+              finishReason: 'stop',
+              outputTokens: undefined,
+            })
+            throw error
+          }
+
+          logEmptyCompletion({
+            model,
+            attempt: attempt + 1,
+            exhausted: false,
+            finishReason: 'stop',
+            outputTokens: undefined,
+          })
+          continue
+        }
+
         if (result.content.some(hasGeneratedContent)) {
           return result
         }
@@ -101,7 +148,6 @@ export function createAmaEmptyCompletionRetryMiddleware(
           finishReason: result.finishReason.raw,
           outputTokens: result.usage.outputTokens.total,
         })
-        result = await doGenerate()
       }
     },
     wrapStream: async ({ doStream, model }) => {
@@ -109,6 +155,20 @@ export function createAmaEmptyCompletionRetryMiddleware(
       let activeReader: ReadableStreamDefaultReader<AmaStreamPart> | undefined
       let cancelled = false
       let cancelReason: unknown
+
+      async function nextRetryStream() {
+        const nextResult = await doStream()
+        if (cancelled) {
+          const retryReader = nextResult.stream.getReader()
+          try {
+            await retryReader.cancel(cancelReason).catch(() => undefined)
+          } finally {
+            retryReader.releaseLock()
+          }
+          return undefined
+        }
+        return nextResult
+      }
 
       return {
         ...initialResult,
@@ -121,6 +181,7 @@ export function createAmaEmptyCompletionRetryMiddleware(
                 const bufferedParts: AmaStreamPart[] = []
                 let hasContent = false
                 let hasError = false
+                let retryableError: unknown
                 let finishPart: AmaFinishPart | undefined
                 const reader = result.stream.getReader()
                 activeReader = reader
@@ -137,6 +198,20 @@ export function createAmaEmptyCompletionRetryMiddleware(
                     }
 
                     if (value.type === 'error') {
+                      if (!hasContent && isRetryableEmptyStructuredOutputError(value.error)) {
+                        if (attempt < maxRetries) {
+                          retryableError = value.error
+                          await reader.cancel().catch(() => undefined)
+                          break
+                        }
+                        logEmptyCompletion({
+                          model,
+                          attempt: attempt + 1,
+                          exhausted: true,
+                          finishReason: 'stop',
+                          outputTokens: undefined,
+                        })
+                      }
                       hasError = true
                     }
 
@@ -160,6 +235,23 @@ export function createAmaEmptyCompletionRetryMiddleware(
                     }
                     controller.enqueue(value)
                   }
+                } catch (error) {
+                  if (!cancelled && !hasContent && isRetryableEmptyStructuredOutputError(error)) {
+                    if (attempt < maxRetries) {
+                      retryableError = error
+                    } else {
+                      logEmptyCompletion({
+                        model,
+                        attempt: attempt + 1,
+                        exhausted: true,
+                        finishReason: 'stop',
+                        outputTokens: undefined,
+                      })
+                      throw error
+                    }
+                  } else {
+                    throw error
+                  }
                 } finally {
                   if (activeReader === reader) {
                     activeReader = undefined
@@ -169,6 +261,22 @@ export function createAmaEmptyCompletionRetryMiddleware(
 
                 if (cancelled) {
                   return
+                }
+
+                if (retryableError !== undefined) {
+                  logEmptyCompletion({
+                    model,
+                    attempt: attempt + 1,
+                    exhausted: false,
+                    finishReason: 'stop',
+                    outputTokens: undefined,
+                  })
+                  const nextResult = await nextRetryStream()
+                  if (!nextResult) {
+                    return
+                  }
+                  result = nextResult
+                  continue
                 }
 
                 if (hasContent) {
@@ -219,14 +327,8 @@ export function createAmaEmptyCompletionRetryMiddleware(
                   finishReason: finishPart.finishReason.raw,
                   outputTokens: finishPart.usage.outputTokens.total,
                 })
-                const nextResult = await doStream()
-                if (cancelled) {
-                  const retryReader = nextResult.stream.getReader()
-                  try {
-                    await retryReader.cancel(cancelReason).catch(() => undefined)
-                  } finally {
-                    retryReader.releaseLock()
-                  }
+                const nextResult = await nextRetryStream()
+                if (!nextResult) {
                   return
                 }
                 result = nextResult

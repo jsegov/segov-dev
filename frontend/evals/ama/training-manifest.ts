@@ -1,5 +1,7 @@
+import { readFileSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { amaEvalDataset } from './dataset'
 import { sha256 } from './hashes'
 import {
@@ -8,6 +10,22 @@ import {
   finalReleaseDataset,
 } from './release'
 import { SELECTION_DATASET_SHA256 } from './run'
+
+function evalFileUrl(relativePath: string): URL {
+  if (import.meta.url.startsWith('file:')) {
+    return new URL(relativePath, import.meta.url)
+  }
+  return pathToFileURL(resolve(import.meta.dirname, relativePath))
+}
+
+function hashFilesSync(files: URL[]): string {
+  return sha256(
+    files.map((file) => ({
+      name: file.pathname.split('/').pop(),
+      content: readFileSync(file, 'utf8'),
+    })),
+  )
+}
 
 export function buildTrainingEvalManifests() {
   assertFrozenFinalSuite()
@@ -40,6 +58,11 @@ export function buildTrainingEvalManifests() {
     schema_version: 1,
     kind: 'ama_release_policy',
     ...identity,
+    selection_fixture_sha256: hashFilesSync([evalFileUrl('./fixtures.ts')]),
+    final_fixture_sha256: hashFilesSync([
+      evalFileUrl('./final-release.json'),
+      evalFileUrl('./release.ts'),
+    ]),
     selection_case_ids: amaEvalDataset.map((item) => item.id),
     final_case_ids: finalReleaseDataset.map((item) => item.id),
     selection_judge_case_ids: amaEvalDataset.filter((item) => item.judge).map((item) => item.id),

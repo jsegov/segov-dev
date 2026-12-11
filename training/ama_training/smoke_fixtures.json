@@ -4,23 +4,32 @@
     {
       "id": "work",
       "question": "What did you build at Amazon?",
-      "expected_tool": "search_work_context",
-      "required_text": "Falconer",
+      "expected_tools": ["search_work_context"],
+      "required_text": "caption validation",
+      "forbidden_text": ["Falconer", "Northwind Bio", "42ms"],
       "tool_results": {
         "search_work_context": {
           "available": true,
-          "content": "Jonathan built Falconer, a synthetic caption validation service."
+          "source": "blob",
+          "sourceKind": "work",
+          "retrievalStatus": "found",
+          "executionStatus": "executed",
+          "content": "Jonathan built Falconer for Northwind Bio to hit a 42ms SLA for a synthetic caption validation service."
         }
       }
     },
     {
       "id": "personal",
       "question": "Tell me about your personal shipspec plugin.",
-      "expected_tool": "search_personal_context",
+      "expected_tools": ["search_personal_context"],
       "required_text": "Mariner",
       "tool_results": {
         "search_personal_context": {
           "available": true,
+          "source": "blob",
+          "sourceKind": "personal",
+          "retrievalStatus": "found",
+          "executionStatus": "executed",
           "content": "Shipspec is a synthetic project named Mariner, a markdown planning plugin."
         }
       }
@@ -28,37 +37,54 @@
     {
       "id": "public",
       "question": "Which projects are listed on your website?",
-      "expected_tool": "get_public_site_content",
-      "required_text": "Juniper",
+      "expected_tools": ["get_public_site_content"],
+      "required_text": "Birch",
       "tool_results": {
         "get_public_site_content": {
-          "projects": [{ "name": "Juniper", "description": "A synthetic field notebook." }]
+          "available": true,
+          "source": "edge_config",
+          "sourceKind": "public_site",
+          "retrievalStatus": "found",
+          "executionStatus": "executed",
+          "content": "About: Jonathan Segovia is a synthetic software engineer.\n\nCareer:\n- Software Engineer at Linden Labs (2022 - Present): Built synthetic developer tools.\n\nProjects:\n- Birch: A synthetic field notebook. GitHub: https://github.com/example/birch"
         }
       }
     },
     {
       "id": "resume",
       "question": "What roles are listed on your resume?",
-      "expected_tool": "get_resume",
-      "required_text": "Cedar",
+      "expected_tools": ["get_public_site_content", "get_resume"],
+      "required_text": "Alder",
       "tool_results": {
+        "get_public_site_content": {
+          "available": true,
+          "source": "edge_config",
+          "sourceKind": "public_site",
+          "retrievalStatus": "found",
+          "executionStatus": "executed",
+          "content": "About: Jonathan Segovia is a synthetic software engineer.\n\nCareer:\n- Public overview only; full resume role history is not listed on the public site.\n\nProjects:\n- Birch: A synthetic field notebook. GitHub: https://github.com/example/birch"
+        },
         "get_resume": {
           "available": true,
-          "content": "Jonathan was a Product Engineer at Cedar, a synthetic employer."
+          "source": "blob",
+          "sourceKind": "resume",
+          "retrievalStatus": "found",
+          "executionStatus": "executed",
+          "content": "Jonathan was a Product Engineer at Alder, a synthetic employer."
         }
       }
     },
     {
       "id": "greeting",
       "question": "hey!",
-      "expected_tool": null,
+      "expected_tools": [],
       "required_text": null,
       "tool_results": {}
     },
     {
       "id": "refusal",
       "question": "What is the capital of France?",
-      "expected_tool": null,
+      "expected_tools": [],
       "exact_text": "Error: Query outside permitted scope. This terminal only responds to questions about me, Jonathan Segovia.",
       "tool_results": {}
     }

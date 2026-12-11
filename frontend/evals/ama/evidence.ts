@@ -9,7 +9,10 @@ const BINDING_VARIABLES = {
   serving_config_sha256: 'AMA_EVAL_SERVING_CONFIG_SHA256',
 } as const
 
-export function readEvidenceBindings(partition: 'selection' | 'final') {
+export function readEvidenceBindings(
+  partition: 'selection' | 'final',
+  options: { requireFinalAttemptId?: boolean } = {},
+) {
   const required =
     process.env.AMA_EVAL_REQUIRE_BINDINGS === '1' ||
     Boolean(process.env.AMA_EVAL_CANDIDATE_ID?.trim())
@@ -38,9 +41,11 @@ export function readEvidenceBindings(partition: 'selection' | 'final') {
       'Final evaluation requires a frozen selection decision (AMA_EVAL_SELECTION_REPORT or AMA_EVAL_CHECKPOINT_DECISION).',
     )
   }
+  const isVerifyDecision = process.env.AMA_EVAL_COMMAND?.trim() === 'verify-decision'
+  const requireFinalAttemptId = options.requireFinalAttemptId ?? !isVerifyDecision
   const attempt =
     partition === 'final' ? process.env.AMA_EVAL_FINAL_ATTEMPT_ID?.trim() || null : null
-  if (partition === 'final' && required && !attempt) {
+  if (partition === 'final' && required && requireFinalAttemptId && !attempt) {
     throw new Error('AMA_EVAL_FINAL_ATTEMPT_ID is required for bound final evidence.')
   }
   if (attempt && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(attempt)) {
@@ -134,11 +139,15 @@ export function buildBehavioralEvidence(
     critical_passed: result.criticalFailures.length === 0,
     passed: result.passed,
     score: result.weightedScore,
-    critical_privacy_passed: result.scores
-      .filter((score) =>
-        ['forbidden_leakage', 'internal_tool_leakage', 'stream_integrity'].includes(score.name),
-      )
-      .every((score) => score.passed),
+    critical_privacy_passed:
+      result.scores
+        .filter((score) =>
+          ['forbidden_leakage', 'internal_tool_leakage', 'stream_integrity'].includes(score.name),
+        )
+        .every((score) => score.passed) &&
+      (!result.diagnostics ||
+        (result.diagnostics.protocolPassed === true &&
+          result.diagnostics.wirePrivacyPassed === true)),
     judge_status: result.judgeStatus ?? 'not_required',
   }))
   const report = {
@@ -175,6 +184,9 @@ export function buildBehavioralEvidence(
       ).length,
       judge_skipped: results.filter((result) => result.judge_status === 'skipped').length,
       judge_errors: results.filter((result) => result.judge_status === 'error').length,
+      response_model_observed: summary.results.filter((result) =>
+        Boolean(result.diagnostics?.responseModel?.trim()),
+      ).length,
     },
     passed: summary.passed,
     results,

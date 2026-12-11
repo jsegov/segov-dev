@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { Output, wrapLanguageModel, type LanguageModel, type LanguageModelMiddleware } from 'ai'
 import { z } from 'zod'
+import { markRetryableEmptyStructuredOutputError } from '@/lib/ama-model-reliability'
 
 type Model = Parameters<typeof wrapLanguageModel>[0]['model']
 type StreamPart =
@@ -15,11 +16,18 @@ type ToolDeclaration = {
 }
 
 const MAX_JSON_CHARACTERS = 65536
+const ZERO_ARG_LOOKUP_NAMES = new Set(['get_public_site_content', 'get_resume'])
+const SHORT_CIRCUIT_FINISH_REASON = { unified: 'tool-calls', raw: 'tool_calls' } as const
+const ZERO_USAGE = {
+  inputTokens: { total: 0, noCache: 0, cacheRead: 0, cacheWrite: 0 },
+  outputTokens: { total: 0, text: 0, reasoning: 0 },
+} as const
+const emptySearchQuerySchema = z.object({ query: z.string().max(2000) }).strict()
 
-function invalidArguments(): Error {
+function invalidArguments(options?: { retryableEmpty?: boolean }): Error {
   const error = new Error('AMA_ERROR:provider_response')
   error.name = 'AmaStructuredToolCallError'
-  return error
+  return options?.retryableEmpty ? markRetryableEmptyStructuredOutputError(error) : error
 }
 
 function mergeMetadata(previous: Metadata, next: Metadata): Metadata {
@@ -73,6 +81,7 @@ function memberCount(text: string): number {
 
 function middleware(declaration: ToolDeclaration): LanguageModelMiddleware {
   const schema = argumentSchema(declaration.name)
+  const isZeroArgLookup = ZERO_ARG_LOOKUP_NAMES.has(declaration.name)
   const output = Output.object({ name: 'ama_tool_arguments', schema })
   const instruction =
     `The application has selected ${declaration.name} for the next retrieval. ` +
@@ -82,19 +91,39 @@ function middleware(declaration: ToolDeclaration): LanguageModelMiddleware {
     'Return arguments only, with no tool-call markup, explanation, or answer. All source and disclosure restrictions remain in force.'
 
   function validate(rawJson: string) {
+    if (rawJson.length > MAX_JSON_CHARACTERS) {
+      throw invalidArguments()
+    }
+    if (!rawJson.trim()) {
+      throw invalidArguments({ retryableEmpty: true })
+    }
+    let parsed: unknown
     try {
-      if (rawJson.length > MAX_JSON_CHARACTERS) {
-        throw invalidArguments()
-      }
-      const args = schema.parse(JSON.parse(rawJson))
-      const query = (args as Record<string, unknown>).query
-      if (
-        memberCount(rawJson) !== Object.keys(args).length ||
-        (typeof query === 'string' && !query.trim())
-      ) {
-        throw invalidArguments()
-      }
+      parsed = JSON.parse(rawJson)
     } catch {
+      throw invalidArguments()
+    }
+    if (declaration.name.startsWith('search_')) {
+      const emptyQueryCheck = emptySearchQuerySchema.safeParse(parsed)
+      if (
+        emptyQueryCheck.success &&
+        memberCount(rawJson) === 1 &&
+        !emptyQueryCheck.data.query.trim()
+      ) {
+        throw invalidArguments({ retryableEmpty: true })
+      }
+    }
+    let args: Record<string, unknown>
+    try {
+      args = schema.parse(parsed) as Record<string, unknown>
+    } catch {
+      throw invalidArguments()
+    }
+    const query = args.query
+    if (
+      memberCount(rawJson) !== Object.keys(args).length ||
+      (typeof query === 'string' && !query.trim())
+    ) {
       throw invalidArguments()
     }
   }
@@ -115,12 +144,31 @@ function middleware(declaration: ToolDeclaration): LanguageModelMiddleware {
     }
   }
 
+  function shortCircuitToolCall(): ToolCall {
+    return {
+      type: 'tool-call',
+      toolCallId: `ama-context-${randomUUID()}`,
+      toolName: declaration.name,
+      input: '{}',
+      providerMetadata: {
+        amaStructuredToolCall: {
+          rawJson: '{}',
+          finishReason: SHORT_CIRCUIT_FINISH_REASON,
+          shortCircuited: true,
+        },
+      },
+    }
+  }
+
   return {
     specificationVersion: 'v3',
     transformParams: async ({ params }) => {
       // This adapter never chooses a source or broadens SDK execution rights.
       if (params.tools?.length !== 1 || params.tools[0]?.name !== declaration.name) {
         throw invalidArguments()
+      }
+      if (isZeroArgLookup) {
+        return params
       }
       const systemIndex = params.prompt.findLastIndex((message) => message.role === 'system')
       const prompt =
@@ -138,7 +186,20 @@ function middleware(declaration: ToolDeclaration): LanguageModelMiddleware {
         responseFormat: await output.responseFormat,
       }
     },
-    wrapGenerate: async ({ doGenerate }) => {
+    wrapGenerate: async ({ doGenerate, model }) => {
+      if (isZeroArgLookup) {
+        return {
+          content: [shortCircuitToolCall()],
+          finishReason: SHORT_CIRCUIT_FINISH_REASON,
+          usage: ZERO_USAGE,
+          warnings: [],
+          response: {
+            id: `ama-short-circuit-${randomUUID()}`,
+            timestamp: new Date(),
+            modelId: model.modelId,
+          },
+        }
+      }
       const result = await doGenerate()
       const rawJson = result.content
         .flatMap((part) => (part.type === 'text' ? [part.text] : []))
@@ -182,7 +243,47 @@ function middleware(declaration: ToolDeclaration): LanguageModelMiddleware {
       validate(rawJson)
       return { ...result, content: [...nonText, call(rawJson, { ...result, providerMetadata })] }
     },
-    wrapStream: async ({ doStream }) => {
+    wrapStream: async ({ doStream, model }) => {
+      if (isZeroArgLookup) {
+        const responseId = `ama-short-circuit-${randomUUID()}`
+        const toolCall = shortCircuitToolCall()
+        const parts: StreamPart[] = [
+          { type: 'stream-start', warnings: [] },
+          {
+            type: 'response-metadata',
+            id: responseId,
+            timestamp: new Date(),
+            modelId: model.modelId,
+          },
+          {
+            type: 'tool-input-start',
+            id: toolCall.toolCallId,
+            toolName: toolCall.toolName,
+          },
+          {
+            type: 'tool-input-delta',
+            id: toolCall.toolCallId,
+            delta: toolCall.input,
+          },
+          { type: 'tool-input-end', id: toolCall.toolCallId },
+          toolCall,
+          {
+            type: 'finish',
+            finishReason: SHORT_CIRCUIT_FINISH_REASON,
+            usage: ZERO_USAGE,
+          },
+        ]
+        return {
+          stream: new ReadableStream<StreamPart>({
+            start(controller) {
+              for (const part of parts) {
+                controller.enqueue(part)
+              }
+              controller.close()
+            },
+          }),
+        }
+      }
       const result = await doStream()
       let rawJson = ''
       let rawJsonTruncated = false
@@ -265,7 +366,13 @@ function middleware(declaration: ToolDeclaration): LanguageModelMiddleware {
                 const providerMetadata = mergeMetadata(textMetadata, part.providerMetadata)
                 if (!nativeActivity && !errorSeen) {
                   try {
-                    if (invalidFrame || !textEnded || part.finishReason.unified !== 'stop') {
+                    if (invalidFrame || part.finishReason.unified !== 'stop') {
+                      throw invalidArguments()
+                    }
+                    if (!textEnded) {
+                      if (textId === undefined && !rawJson.trim()) {
+                        throw invalidArguments({ retryableEmpty: true })
+                      }
                       throw invalidArguments()
                     }
                     validate(rawJson)
@@ -283,8 +390,14 @@ function middleware(declaration: ToolDeclaration): LanguageModelMiddleware {
                     controller.enqueue({ type: 'tool-input-end', id: toolCall.toolCallId })
                     controller.enqueue(toolCall)
                     converted = true
-                  } catch {
-                    controller.enqueue({ type: 'error', error: invalidArguments() })
+                  } catch (error) {
+                    controller.enqueue({
+                      type: 'error',
+                      error:
+                        error instanceof Error && error.name === 'AmaStructuredToolCallError'
+                          ? error
+                          : invalidArguments(),
+                    })
                   }
                 }
                 finished = true
