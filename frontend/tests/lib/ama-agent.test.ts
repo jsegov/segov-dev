@@ -124,14 +124,15 @@ describe('createAmaAgent', () => {
     expect(OUT_OF_SCOPE_MESSAGE).toBe(
       'Error: Query outside permitted scope. This terminal only responds to questions about me, Jonathan Segovia.',
     )
+    expect(PUBLIC_SITE_CONTENT_UNAVAILABLE_MESSAGE).toContain('https://github.com/jsegov')
     expect(PUBLIC_SITE_CONTENT_UNAVAILABLE_MESSAGE).not.toMatch(/career|projects\s+pages?/i)
     expect(AMA_INSTRUCTIONS).toContain('Answer as Jonathan in the first person')
     expect(AMA_INSTRUCTIONS).toContain('first-person pronouns such as "I", "me", and "my"')
     expect(AMA_INSTRUCTIONS).toContain('Never describe me as "he", "him", or "his"')
     expect(AMA_INSTRUCTIONS).toContain('[Project Name](https://github.com/...)')
     expect(AMA_INSTRUCTIONS).toContain('unless the user asks for plain text or no links')
-    expect(AMA_INSTRUCTIONS).toContain('Never invent or guess URLs.')
-    expect(AMA_INSTRUCTIONS).toContain('Never refer to Career or Projects pages.')
+    expect(AMA_INSTRUCTIONS).toContain('Never invent or guess URLs or GitHub handles')
+    expect(AMA_INSTRUCTIONS).toContain('Never refer to Career, Projects, or project pages')
     expect(AMA_INSTRUCTIONS).not.toContain('Career and Projects pages')
     expect(AMA_INSTRUCTIONS).toContain('Prefer: "I worked on scaling a real-time data pipeline')
     expect(AMA_INSTRUCTIONS).toContain('Avoid: "I built a 3-tier Kafka → Redis pipeline')

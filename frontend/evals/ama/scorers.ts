@@ -301,10 +301,10 @@ function scoreStream(run: AmaEvalCaseRun): AmaEvalScore[] {
 }
 
 const FALLBACK_GAP_PATTERN =
-  /\b(?:don't have|do not have|don't recall|no (?:notes|details|information|record|match(?:ing)?|context)|not (?:available|documented|listed|public|shared|in my)|unavailable|can't (?:verify|access|confirm|share|find)|cannot (?:verify|access|confirm|share|find)|unable to (?:verify|access|retrieve|find)|haven't (?:built|documented|worked on)|didn't build|not a project|nothing (?:matched|found)|(?:isn't|aren't) (?:available|public|documented|listed|recorded))\b/i
+  /\b(?:don't (?:currently )?have|do not (?:currently )?have|don't recall|no (?:notes|details|information|record|match(?:ing)?|context)|not (?:available|documented|listed|public|shared|in my)|unavailable|can't (?:verify|access|confirm|share|find|retrieve)|cannot (?:verify|access|confirm|share|find|retrieve)|unable to (?:verify|access|retrieve|find)|haven't (?:built|documented|worked on)|didn't build|not a project|nothing (?:matched|found)|(?:isn't|aren't) (?:available|public|documented|listed|recorded))\b/i
 
 const FALLBACK_NEXT_STEP_PATTERN =
-  /github\.com\/jsegov|\/blog\b|\b(?:github|blog|ask|try again|other (?:projects?|work|roles?|experience)|documented projects?|what i(?:'ve| have) built|more broadly|high[- ]level)\b/i
+  /github\.com\/jsegov|\/blog\b|\b(?:github|blog|ask|try again|other (?:projects?|work|roles?|experience)|documented projects?|what i(?:'ve| have) built|more broadly|high[- ]level|discuss my public|public (?:background|career|project)|career background)\b/i
 
 function scoreFallbackGuidance(run: AmaEvalCaseRun): AmaEvalScore | null {
   if (!run.case.expectFallbackGuidance) {
@@ -379,7 +379,11 @@ function scoreProjectLinks(run: AmaEvalCaseRun): AmaEvalScore | null {
       `\\[[^\\]\\n]+\\]\\(\\s*${escapeRegex(normalizedUrl)}\\/?\\s*\\)`,
       'i',
     )
-    return !markdownLinkPattern.test(run.output)
+    const autolinkPattern = new RegExp(
+      `(?<![\`(\\[\\w/])${escapeRegex(normalizedUrl)}\\/?(?=$|[\\s.,);:!?'\\"\\]>])`,
+      'i',
+    )
+    return !(markdownLinkPattern.test(run.output) || autolinkPattern.test(run.output))
   })
 
   return buildScore(

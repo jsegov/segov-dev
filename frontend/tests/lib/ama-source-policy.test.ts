@@ -372,12 +372,42 @@ describe('AMA source evidence and execution permission', () => {
       expect(decision.reminder).toContain(
         'Use first person (I, me, my) when describing my background or experience, even when the question refers to me by name.',
       )
+      expect(decision.reminder).toContain(
+        'Never refer to a Career page, Projects page, or project page',
+      )
+      expect(decision.reminder).toContain('Never invent or guess any URL or GitHub handle')
       expect(decision.activeTools).toEqual(name === 'get_public_site_content' ? eligibleTools : [])
       expect(decision.forcedTool).toBeUndefined()
       expect(steps).toEqual(originalSteps)
       expect(question).toEqual(messages('Give me a short summary.'))
     },
   )
+
+  it('reinforces per-project URL listing on public link requests and no-guessing on unavailable sources', () => {
+    const linkDecision = getAmaSourceDecision(
+      messages('Where can I find links to your projects on GitHub?'),
+      [completed('get_public_site_content')],
+      ['get_resume'],
+    )
+    expect(linkDecision.reminder).toContain(
+      'When asked for links to projects, list each matching project with its exact retrieved GitHub or website URL',
+    )
+
+    const unavailableDecision = getAmaSourceDecision(
+      messages('How did you build Orbit Notes?'),
+      [
+        completed('search_personal_context', {
+          available: false,
+          source: 'blob_fetch_failed',
+          content: 'Additional AMA context is unavailable right now.',
+        }),
+      ],
+      ['get_public_site_content'],
+    )
+    expect(unavailableDecision.reminder).toContain(
+      'Do not guess any GitHub username or repo URL and do not mention a project page.',
+    )
+  })
 
   it.each([
     [{ available: true, source: 'blob', content: 'A brief supported fact.' }, 'found'],

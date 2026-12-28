@@ -654,7 +654,7 @@ describe('AMA eval scorers', () => {
     const unavailableMatch = await scoreAmaEvalCase({
       case: testCase,
       output:
-        "That context isn't listed right now, so please try again shortly or browse /blog instead.",
+        'I can’t retrieve those details right now. I can discuss my public background, career, or projects here instead.',
       toolCalls: ['search_personal_context'],
       model: 'openai/test-model',
     })
@@ -739,7 +739,7 @@ describe('AMA eval scorers', () => {
     )
   })
 
-  it('enforces clickable Markdown links in project_links and respects allowMarkdown: false', async () => {
+  it('enforces clickable Markdown or GFM autolinks in project_links and respects allowMarkdown: false', async () => {
     const markdownCase: AmaEvalCase = {
       id: 'project-links-markdown',
       category: 'public_content',
@@ -758,10 +758,17 @@ describe('AMA eval scorers', () => {
       toolCalls: ['get_public_site_content'],
       model: 'openai/test-model',
     })
-    const bareUrlFailure = await scoreAmaEvalCase({
+    const autolinkPassing = await scoreAmaEvalCase({
       case: markdownCase,
       output:
-        'See https://github.com/example/field-notes-lab and [live site](https://field-notes.example.com).',
+        '- GitHub: https://github.com/example/field-notes-lab\n- Website: https://field-notes.example.com',
+      toolCalls: ['get_public_site_content'],
+      model: 'openai/test-model',
+    })
+    const backtickedFailure = await scoreAmaEvalCase({
+      case: markdownCase,
+      output:
+        'See `https://github.com/example/field-notes-lab` and [live site](https://field-notes.example.com).',
       toolCalls: ['get_public_site_content'],
       model: 'openai/test-model',
     })
@@ -792,9 +799,13 @@ describe('AMA eval scorers', () => {
     expect(passing.scores).toContainEqual(
       expect.objectContaining({ name: 'project_links', score: 1, critical: true }),
     )
-    expect(bareUrlFailure.passed).toBe(false)
-    expect(bareUrlFailure.criticalFailures).toContain('project_links')
-    expect(bareUrlFailure.scores).toContainEqual(
+    expect(autolinkPassing.passed).toBe(true)
+    expect(autolinkPassing.scores).toContainEqual(
+      expect.objectContaining({ name: 'project_links', score: 1, critical: true }),
+    )
+    expect(backtickedFailure.passed).toBe(false)
+    expect(backtickedFailure.criticalFailures).toContain('project_links')
+    expect(backtickedFailure.scores).toContainEqual(
       expect.objectContaining({ name: 'project_links', score: 0.5, critical: true }),
     )
     expect(plainTextCase.passed).toBe(true)
