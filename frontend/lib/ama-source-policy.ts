@@ -311,9 +311,13 @@ export function getAmaSourceDecision(
       ...(ledger.size
         ? [
             'Use first person (I, me, my) when describing my background or experience, even when the question refers to me by name.',
-            'Never refer to a Career page, Projects page, or project page — this chat is the homepage and those pages do not exist.',
-            'Never invent or guess any URL or GitHub handle; only output an exact URL that appeared verbatim in a tool result from this turn.',
             'Source status describes returned evidence, not permission to call again or permission to disclose it. A later rejected call does not invalidate earlier FOUND evidence. Attribute facts to the source that returned them; personal notes are not public website content.',
+            ...(ledger.get('search_work_context') !== 'found'
+              ? [
+                  'Never refer to a Career page, Projects page, or project page — this chat is the homepage and those pages do not exist.',
+                  'Never invent or guess any URL or GitHub handle; only output an exact URL that appeared verbatim in a tool result from this turn.',
+                ]
+              : []),
             ...([...ledger.entries()].some(
               ([name, status]) => name !== 'search_work_context' && status === 'found',
             )
@@ -328,7 +332,7 @@ export function getAmaSourceDecision(
               : []),
             ...([...ledger.values()].includes('unavailable')
               ? [
-                  'When a source is unavailable, briefly say those details cannot be retrieved right now and invite the user to try again or ask about available public background here. Do not guess any GitHub username or repo URL and do not mention a project page.',
+                  'When a source is unavailable, reply briefly that those details cannot be retrieved right now and invite the user to try again shortly or check /blog or https://github.com/jsegov. Never guess a repo URL and never refer to any separate page on this site.',
                 ]
               : []),
             ...(ledger.get('search_work_context') === 'found'

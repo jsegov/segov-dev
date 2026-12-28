@@ -634,6 +634,7 @@ describe('AMA_CONTEXT_UNAVAILABLE_MESSAGE', () => {
     expect(AMA_CONTEXT_UNAVAILABLE_MESSAGE).not.toMatch(
       /\b(?:career|projects)\s+(?:and\s+(?:career|projects)\s+)?pages?\b|\/(?:ama|career|projects)\b/i,
     )
-    expect(AMA_CONTEXT_UNAVAILABLE_MESSAGE).toContain('public background and projects here')
+    expect(AMA_CONTEXT_UNAVAILABLE_MESSAGE).toContain('public background here')
+    expect(AMA_CONTEXT_UNAVAILABLE_MESSAGE).toContain('https://github.com/jsegov')
   })
 })

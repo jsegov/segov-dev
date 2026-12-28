@@ -372,10 +372,14 @@ describe('AMA source evidence and execution permission', () => {
       expect(decision.reminder).toContain(
         'Use first person (I, me, my) when describing my background or experience, even when the question refers to me by name.',
       )
-      expect(decision.reminder).toContain(
-        'Never refer to a Career page, Projects page, or project page',
-      )
-      expect(decision.reminder).toContain('Never invent or guess any URL or GitHub handle')
+      if (name === 'search_work_context') {
+        expect(decision.reminder).not.toContain('Never invent or guess any URL or GitHub handle')
+      } else {
+        expect(decision.reminder).toContain(
+          'Never refer to a Career page, Projects page, or project page',
+        )
+        expect(decision.reminder).toContain('Never invent or guess any URL or GitHub handle')
+      }
       expect(decision.activeTools).toEqual(name === 'get_public_site_content' ? eligibleTools : [])
       expect(decision.forcedTool).toBeUndefined()
       expect(steps).toEqual(originalSteps)
@@ -405,7 +409,7 @@ describe('AMA source evidence and execution permission', () => {
       ['get_public_site_content'],
     )
     expect(unavailableDecision.reminder).toContain(
-      'Do not guess any GitHub username or repo URL and do not mention a project page.',
+      'Never guess a repo URL and never refer to any separate page on this site.',
     )
   })
 
