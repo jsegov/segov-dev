@@ -4,67 +4,75 @@
 
 @layer base {
   :root {
-    /* Light Mode - Terminal Aesthetic (Paper/Ink style) */
+    /* Light Mode - Warm Editorial Paper / Ink */
     --background: 45 29% 97%; /* #fbfaf5 - Warm off-white paper */
-    --foreground: 0 0% 10%; /* #1a1a1a - Soft black ink */
+    --foreground: 240 6% 10%; /* #18181b - Soft charcoal ink */
 
-    --card: 45 29% 97%;
-    --card-foreground: 0 0% 10%;
+    --card: 0 0% 100%;
+    --card-foreground: 240 6% 10%;
 
-    --popover: 45 29% 97%;
-    --popover-foreground: 0 0% 10%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 240 6% 10%;
 
-    --primary: 0 0% 9%;
+    --primary: 240 6% 10%;
     --primary-foreground: 0 0% 98%;
 
-    --secondary: 0 0% 96.1%;
-    --secondary-foreground: 0 0% 9%;
+    --secondary: 45 18% 93%;
+    --secondary-foreground: 240 6% 10%;
 
-    --muted: 0 0% 96.1%;
-    --muted-foreground: 0 0% 45.1%;
+    --muted: 45 18% 93%;
+    --muted-foreground: 240 4% 40%;
 
-    --accent: 0 0% 96.1%;
-    --accent-foreground: 0 0% 9%;
+    --accent: 45 16% 90%;
+    --accent-foreground: 240 6% 10%;
 
     --destructive: 0 74% 42%;
     --destructive-foreground: 0 0% 98%;
 
-    --border: 0 0% 10%; /* Dark border for contrast in light mode */
-    --input: 0 0% 10%;
-    --ring: 0 0% 10%;
+    --border: 40 12% 84%;
+    --input: 40 12% 80%;
+    --ring: 240 6% 24%;
+
+    --link: 221 83% 45%;
+    --status-ready: 152 69% 36%;
+    --status-warming: 38 92% 45%;
 
     --radius: 0.5rem;
   }
 
   .dark {
-    /* Dark Mode - Original Terminal Aesthetic */
-    --background: 0 0% 3.9%; /* #0a0a0a */
-    --foreground: 0 0% 87.8%; /* #e0e0e0 */
+    /* Dark Mode - Crisp Neutral Charcoal */
+    --background: 240 10% 3.9%; /* #09090b */
+    --foreground: 240 5% 91%; /* #e7e7ec */
 
-    --card: 0 0% 3.9%;
-    --card-foreground: 0 0% 87.8%;
+    --card: 240 6% 7.5%; /* #121215 */
+    --card-foreground: 240 5% 91%;
 
-    --popover: 0 0% 3.9%;
-    --popover-foreground: 0 0% 87.8%;
+    --popover: 240 6% 8.5%;
+    --popover-foreground: 240 5% 91%;
 
     --primary: 0 0% 98%;
-    --primary-foreground: 0 0% 9%;
+    --primary-foreground: 240 6% 10%;
 
-    --secondary: 0 0% 14.9%;
-    --secondary-foreground: 0 0% 98%;
+    --secondary: 240 5% 13%;
+    --secondary-foreground: 240 5% 91%;
 
-    --muted: 0 0% 14.9%;
-    --muted-foreground: 0 0% 63.9%;
+    --muted: 240 5% 12%;
+    --muted-foreground: 240 5% 63%;
 
-    --accent: 0 0% 14.9%;
+    --accent: 240 5% 16%;
     --accent-foreground: 0 0% 98%;
 
     --destructive: 0 84% 66%;
-    --destructive-foreground: 0 0% 9%;
+    --destructive-foreground: 240 10% 6%;
 
-    --border: 0 0% 87.8%; /* Light border for contrast in dark mode */
-    --input: 0 0% 87.8%;
-    --ring: 0 0% 83.1%;
+    --border: 240 4% 18%;
+    --input: 240 4% 22%;
+    --ring: 240 5% 65%;
+
+    --link: 213 94% 68%;
+    --status-ready: 158 64% 52%;
+    --status-warming: 43 96% 56%;
   }
 }
 
@@ -79,11 +87,11 @@
 
 @layer components {
   .terminal-container {
-    @apply p-4 md:p-6 lg:p-8 bg-background border border-border/30 rounded-md;
+    @apply p-4 md:p-6 lg:p-8 bg-background border border-border rounded-md;
   }
 
   .terminal-header {
-    @apply flex items-center mb-4 pb-2 border-b border-border/30;
+    @apply flex items-center mb-4 pb-2 border-b border-border;
   }
 
   .terminal-title {
@@ -103,19 +111,19 @@
   }
 
   .card {
-    @apply border border-border/30 rounded-md p-4 hover:border-border transition-colors duration-200 bg-card text-card-foreground;
+    @apply border border-border rounded-md p-4 hover:border-foreground/30 transition-colors duration-200 bg-card text-card-foreground;
   }
 
   .terminal-window {
-    @apply bg-background border border-border/30 rounded-md overflow-hidden;
+    @apply bg-background border border-border rounded-md overflow-hidden;
   }
 
   .terminal-window-header {
-    @apply bg-muted p-2 border-b border-border/30 flex items-center;
+    @apply bg-muted p-2 border-b border-border flex items-center;
   }
 
   .terminal-window-content {
-    @apply p-4 overflow-y-auto max-h-[70vh];
+    @apply p-4 overflow-y-auto;
   }
 
   .terminal-line {
@@ -140,7 +148,7 @@
   .ama-markdown h4,
   .ama-markdown h5,
   .ama-markdown h6 {
-    @apply mb-2 mt-3 font-bold;
+    @apply mb-2 mt-3 font-semibold text-foreground;
   }
 
   .ama-markdown h1 {
@@ -159,6 +167,14 @@
     @apply mb-2;
   }
 
+  .ama-markdown p:last-child {
+    @apply mb-0;
+  }
+
+  .ama-markdown strong {
+    @apply font-semibold text-foreground;
+  }
+
   .ama-markdown ul,
   .ama-markdown ol {
     @apply my-2 ml-5 space-y-1;
@@ -172,19 +188,47 @@
     @apply list-decimal;
   }
 
-  .ama-markdown a {
-    @apply text-primary underline underline-offset-4;
+  .ama-markdown blockquote {
+    @apply my-3 border-l-2 border-border pl-3.5 text-muted-foreground;
+  }
+
+  .ama-markdown hr {
+    @apply my-4 border-border;
+  }
+
+  .ama-markdown table {
+    @apply my-3 w-full border-collapse text-sm;
+  }
+
+  .ama-markdown th,
+  .ama-markdown td {
+    @apply border border-border px-2.5 py-1.5 text-left;
+  }
+
+  .ama-markdown th {
+    @apply bg-muted/60 font-medium text-foreground;
+  }
+
+  .ama-markdown a:not([data-github-pill='true']) {
+    @apply text-link underline decoration-link/40 underline-offset-4 hover:decoration-link transition-colors;
   }
 
   .ama-markdown code {
-    @apply rounded bg-muted px-1 py-0.5 text-sm text-foreground;
+    @apply rounded bg-muted px-1.5 py-0.5 font-mono text-[0.85em] text-foreground;
   }
 
   .ama-markdown pre {
-    @apply my-3 overflow-x-auto rounded border border-border/30 bg-muted p-3;
+    @apply my-3 overflow-x-auto rounded-lg border border-border bg-muted/60 p-3 font-mono text-xs leading-relaxed;
   }
 
   .ama-markdown pre code {
-    @apply bg-transparent p-0;
+    @apply bg-transparent p-0 text-xs;
+  }
+
+  .ama-markdown[data-streaming='true'] > :last-child:not(ul):not(ol)::after,
+  .ama-markdown[data-streaming='true'] > ul:last-child > li:last-child::after,
+  .ama-markdown[data-streaming='true'] > ol:last-child > li:last-child::after {
+    content: '▍';
+    @apply ml-0.5 inline-block align-baseline font-mono text-foreground/80 animate-blink motion-reduce:animate-none;
   }
 }

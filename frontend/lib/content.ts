@@ -1,6 +1,15 @@
 import { get } from '@vercel/edge-config'
 import { unstable_cache } from 'next/cache'
 import { z } from 'zod'
+import {
+  buildAmaIntroData,
+  DEFAULT_AMA_STARTERS,
+  FALLBACK_AMA_INTRO,
+  PUBLIC_GITHUB_PROFILE_URL,
+  sanitizeAboutDescription,
+  type AmaIntroData,
+  type AmaIntroStarter,
+} from '@/lib/ama-intro'
 
 const AboutMeEntrySchema = z.object({
   description: z.string(),
@@ -118,4 +127,25 @@ export async function getProjects(): Promise<ProjectEntry[]> {
 
 export async function getPublicSiteContent(): Promise<SiteContent> {
   return getSiteContent()
+}
+
+export async function getAmaIntroData(): Promise<AmaIntroData> {
+  try {
+    const siteContent = await getPublicSiteContent()
+    return buildAmaIntroData(siteContent)
+  } catch (error) {
+    const errorName = error instanceof Error && error.name ? error.name : 'UnknownError'
+    console.warn(JSON.stringify({ event: 'ama_intro_site_content_fallback', errorName }))
+    return FALLBACK_AMA_INTRO
+  }
+}
+
+export {
+  buildAmaIntroData,
+  DEFAULT_AMA_STARTERS,
+  FALLBACK_AMA_INTRO,
+  PUBLIC_GITHUB_PROFILE_URL,
+  sanitizeAboutDescription,
+  type AmaIntroData,
+  type AmaIntroStarter,
 }

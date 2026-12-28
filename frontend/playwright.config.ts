@@ -24,7 +24,7 @@ export default defineConfig({
         command: useProductionBuild
           ? 'node tests/browser/start-production.mjs'
           : 'pnpm dev --hostname 127.0.0.1 --port 3100',
-        url: `${baseURL}/ama`,
+        url: `${baseURL}/`,
         reuseExistingServer: !process.env.CI,
         timeout: 120_000,
         env: { AMA_TRACE_LOGGING_ENABLED: '0', HOSTNAME: '127.0.0.1', PORT: '3100' },

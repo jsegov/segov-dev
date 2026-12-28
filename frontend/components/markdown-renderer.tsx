@@ -75,7 +75,7 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
 
         // Horizontal rule
         hr: () => (
-          <div className="relative group my-6 rounded-lg overflow-hidden border border-border/30" />
+          <div className="relative group my-6 rounded-lg overflow-hidden border border-border" />
         ),
 
         // Code blocks

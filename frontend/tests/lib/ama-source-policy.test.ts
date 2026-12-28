@@ -130,6 +130,13 @@ describe('conservative AMA source plans', () => {
     'Which personal projects did you create?',
     'What hobby projects have you worked on?',
     'List your side projects.',
+    'What projects have you built?',
+    'What projects have you built? Include GitHub links.',
+    'List your projects.',
+    'Show me your projects.',
+    'Tell me about your projects.',
+    'What are your most notable projects?',
+    'Give me a bullet list of your projects.',
   ])('obtains a public inventory without forcing technical retrieval: %s', (question) => {
     const prompt = messages(question)
     expect(getAmaSourcePlan(prompt).requiredTools).toEqual(['get_public_site_content'])
@@ -151,6 +158,44 @@ describe('conservative AMA source plans', () => {
         ['get_public_site_content'],
       ).forcedTool,
     ).toBe('get_public_site_content')
+  })
+
+  it.each([
+    ['What projects did you build at work?', ['search_work_context']],
+    ['What projects have you worked on at Harbor Systems?', []],
+    ['What projects did you build for Acme Corp?', []],
+    ['Do not list your projects.', []],
+    ['What projects have I built?', []],
+  ])('protects work-scoped, excluded, and visitor project queries: %s', (question, tools) => {
+    expect(getAmaSourcePlan(messages(question as string)).requiredTools).toEqual(tools)
+  })
+
+  it.each([
+    'Where can I find your projects on GitHub?',
+    'What is your GitHub?',
+    'Share your GitHub repos.',
+  ])('forces public content immediately for bare GitHub and link queries: %s', (question) => {
+    const prompt = messages(question)
+    expect(getAmaSourcePlan(prompt).requiredTools).toEqual(['get_public_site_content'])
+    expect(getAmaSourceDecision(prompt, [], [...AMA_CONTEXT_TOOL_NAMES])).toMatchObject({
+      activeTools: ['get_public_site_content'],
+      forcedTool: 'get_public_site_content',
+    })
+    expect(
+      getAmaSourceDecision(
+        prompt,
+        [completed('get_public_site_content')],
+        ['get_resume', 'search_work_context', 'search_personal_context'],
+      ).activeTools,
+    ).toEqual([])
+  })
+
+  it.each([
+    'What is the GitHub link for React?',
+    'Do not share your GitHub link.',
+    'What is my GitHub URL?',
+  ])('does not force public content for out-of-scope or excluded link queries: %s', (question) => {
+    expect(getAmaSourcePlan(messages(question)).requiredTools).toEqual([])
   })
 
   it.each([
@@ -247,6 +292,7 @@ describe('conservative AMA source plans', () => {
 
   it('still obtains requested public links after adaptively identifying a personal project', () => {
     const question = messages('How did you build Quartz Ledger, and link its repository?')
+    expect(getAmaSourcePlan(question).requiredTools).toEqual([])
     const steps = [completed('search_personal_context')]
     expect(getAmaSourceDecision(question, steps, ['get_public_site_content'])).toMatchObject({
       activeTools: ['get_public_site_content'],
@@ -337,11 +383,11 @@ describe('AMA source evidence and execution permission', () => {
     [{ available: true, source: 'blob', content: 'A brief supported fact.' }, 'found'],
     [{ available: false, source: 'no_matches', content: 'No matching context.' }, 'no_match'],
     [
-      { available: false, source: 'blob_fetch_failed', content: 'Please see Projects.' },
+      { available: false, source: 'blob_fetch_failed', content: 'Additional context unavailable.' },
       'unavailable',
     ],
     [{ available: true, source: 'blob', content: '  ' }, 'empty'],
-    [{ available: false, source: 'empty_blob', content: 'Please see Career.' }, 'empty'],
+    [{ available: false, source: 'empty_blob', content: 'Resume context unavailable.' }, 'empty'],
   ] as const)('distinguishes factual text from unavailable fallback text', (result, status) => {
     expect(describeAmaSourceResult('search_personal_context', result)).toMatchObject({
       sourceKind: 'personal',

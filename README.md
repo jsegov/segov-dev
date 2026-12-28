@@ -1,6 +1,6 @@
 # Jonathan Segovia Portfolio
 
-A frontend-only Next.js portfolio with an AMA chat page powered by Vercel AI SDK Agents and Vercel Blob.
+A frontend-only Next.js portfolio with an AMA chat homepage (`/`) and `/blog` powered by Vercel AI SDK Agents and Vercel Blob.
 
 ## Stack
 
@@ -13,10 +13,10 @@ A frontend-only Next.js portfolio with an AMA chat page powered by Vercel AI SDK
 
 ## Architecture
 
-- UI pages are in `frontend/app/*`
-- Portfolio content for `about`, `career`, and `projects` is loaded from Vercel Edge Config key `siteContent`
-- Blog content is loaded from private Vercel Blob storage under the `BLOB_BLOG_PREFIX` prefix
-- AMA chat UI uses `useChat` and streams from `POST /api/chat`
+- UI pages are in `frontend/app/*`: `/` renders the AMA chat homepage (backed by Edge Config `siteContent` intro data with a static fallback when unset) and `/blog` renders blog posts; legacy `/ama`, `/career`, and `/projects` routes permanently redirect (`308`) to `/`
+- Portfolio content for `about`, `career`, and `projects` is loaded from Vercel Edge Config key `siteContent` to power the `/` AMA intro and the agent's `get_public_site_content` tool
+- Blog content (`/blog` and `/blog/[slug]`) is loaded from private Vercel Blob storage under the `BLOB_BLOG_PREFIX` prefix
+- AMA chat UI (`frontend/components/ama/*`) uses `useChat` and streams from `POST /api/chat`
 - Server route `frontend/app/api/chat/route.ts` runs the agent
 - The route accepts user/assistant text only. Its public SSE projection removes tool payloads,
   reasoning, sources, and metadata after agent execution; complete tool results stay in server

@@ -1,7 +1,9 @@
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import AMAPage from '@/app/ama/page'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { AmaWorkspace } from '@/components/ama/ama-workspace'
+import { INTRO_SEEN_STORAGE_KEY } from '@/components/ama/intro-briefing'
+import { FALLBACK_AMA_INTRO, type AmaIntroData } from '@/lib/ama-intro'
 
 const {
   clearErrorMock,
@@ -26,7 +28,15 @@ vi.mock('@ai-sdk/react', () => ({
 }))
 
 vi.mock('@/components/navbar', () => ({
-  Navbar: () => <div data-testid="navbar" />,
+  Navbar: ({ onNewChat }: { onNewChat?: () => void }) => (
+    <div data-testid="navbar">
+      {onNewChat && (
+        <button type="button" onClick={onNewChat}>
+          New chat
+        </button>
+      )}
+    </div>
+  ),
 }))
 
 vi.mock('@/hooks/use-toast', () => ({
@@ -35,32 +45,91 @@ vi.mock('@/hooks/use-toast', () => ({
   }),
 }))
 
-describe('AMA page', () => {
+const INTRO_FIXTURE: AmaIntroData = {
+  ...FALLBACK_AMA_INTRO,
+  source: 'edge_config',
+  headline: 'Senior Software Engineer',
+  careerSummary: 'Currently Senior Software Engineer at Acme Corp (since Jan 2024).',
+}
+
+function createMemoryStorage() {
+  const store = new Map<string, string>()
+  return {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      store.set(key, value)
+    },
+    removeItem: (key: string) => {
+      store.delete(key)
+    },
+    clear: () => {
+      store.clear()
+    },
+  }
+}
+
+function mockReducedMotion(matches: boolean) {
+  Object.defineProperty(window, 'matchMedia', {
+    writable: true,
+    configurable: true,
+    value: vi.fn().mockImplementation((query: string) => ({
+      matches: query === '(prefers-reduced-motion: reduce)' ? matches : false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })),
+  })
+}
+
+function mockChatReturn(overrides: Record<string, unknown> = {}) {
+  useChatMock.mockReturnValue({
+    status: 'ready',
+    error: undefined,
+    clearError: clearErrorMock,
+    regenerate: regenerateMock,
+    sendMessage: sendMessageMock,
+    setMessages: setMessagesMock,
+    stop: stopMock,
+    messages: [],
+    ...overrides,
+  })
+}
+
+describe('AmaWorkspace', () => {
   const storageKey = 'segov-dev:ama:v1'
   const originalFetch = globalThis.fetch
+  const originalMatchMedia = window.matchMedia
 
   beforeEach(() => {
     vi.clearAllMocks()
-    globalThis.fetch = vi.fn().mockResolvedValue(new Response(null, { status: 200 }))
-    const storage = new Map<string, string>()
+    globalThis.fetch = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        Response.json(
+          { status: 'warmed' },
+          {
+            status: 200,
+          },
+        ),
+      ),
+    )
+
     Object.defineProperty(window, 'localStorage', {
-      value: {
-        getItem: (key: string) => storage.get(key) ?? null,
-        setItem: (key: string, value: string) => storage.set(key, value),
-        removeItem: (key: string) => storage.delete(key),
-        clear: () => storage.clear(),
-      },
+      value: createMemoryStorage(),
+      configurable: true,
+    })
+    Object.defineProperty(window, 'sessionStorage', {
+      value: createMemoryStorage(),
       configurable: true,
     })
     window.localStorage.clear()
-    useChatMock.mockReturnValue({
-      status: 'ready',
-      error: undefined,
-      clearError: clearErrorMock,
-      regenerate: regenerateMock,
-      sendMessage: sendMessageMock,
-      setMessages: setMessagesMock,
-      stop: stopMock,
+    window.sessionStorage.clear()
+    mockReducedMotion(true)
+
+    mockChatReturn({
       messages: [
         {
           id: 'assistant-1',
@@ -77,39 +146,46 @@ describe('AMA page', () => {
   })
 
   afterEach(() => {
+    vi.useRealTimers()
     globalThis.fetch = originalFetch
+    Object.defineProperty(window, 'matchMedia', {
+      value: originalMatchMedia,
+      writable: true,
+      configurable: true,
+    })
     cleanup()
   })
 
-  it('renders completed assistant output in static mode', () => {
-    const { container } = render(<AMAPage />)
+  it('renders completed assistant output in static mode without whitespace-pre-line', () => {
+    const { container } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
     expect(
       screen.getByText(
         'Error: Query outside permitted scope. This terminal only responds to questions about me, Jonathan Segovia.',
       ),
     ).toBeInTheDocument()
+
     const markdownBlocks = Array.from(container.querySelectorAll('.ama-markdown'))
     expect(markdownBlocks.length).toBeGreaterThan(0)
     expect(markdownBlocks.every((block) => block.getAttribute('data-streaming') === 'false')).toBe(
       true,
     )
+    expect(markdownBlocks[0]).not.toHaveClass('whitespace-pre-line')
   })
 
-  it('throttles streamed chat updates to protect React from large SSE chunks', () => {
-    render(<AMAPage />)
+  it('initializes useChat with empty messages and experimental_throttle 50', () => {
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
-    expect(useChatMock).toHaveBeenCalledWith(expect.objectContaining({ experimental_throttle: 50 }))
+    expect(useChatMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        messages: [],
+        experimental_throttle: 50,
+      }),
+    )
   })
 
   it('marks only the active assistant response as streaming', () => {
-    useChatMock.mockReturnValue({
+    mockChatReturn({
       status: 'streaming',
-      error: undefined,
-      clearError: clearErrorMock,
-      regenerate: regenerateMock,
-      sendMessage: sendMessageMock,
-      setMessages: setMessagesMock,
-      stop: stopMock,
       messages: [
         {
           id: 'assistant-0',
@@ -124,7 +200,7 @@ describe('AMA page', () => {
       ],
     })
 
-    const { container } = render(<AMAPage />)
+    const { container } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
     const markdownBlocks = Array.from(container.querySelectorAll('.ama-markdown'))
     expect(markdownBlocks).toHaveLength(2)
@@ -135,7 +211,7 @@ describe('AMA page', () => {
   it('logs only sanitized client stream diagnostics', () => {
     const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined)
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-    render(<AMAPage />)
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
     const chatOptions = useChatMock.mock.calls[0]?.[0] as {
       onFinish?: (event: {
@@ -151,18 +227,21 @@ describe('AMA page', () => {
       }) => void
       onError?: (error: Error) => void
     }
-    chatOptions.onFinish?.({
-      message: {
-        id: 'assistant-1',
-        role: 'assistant',
-        parts: [{ type: 'text', text: 'private response text' }],
-      },
-      finishReason: 'stop',
-      isAbort: false,
-      isDisconnect: false,
-      isError: false,
+
+    act(() => {
+      chatOptions.onFinish?.({
+        message: {
+          id: 'assistant-1',
+          role: 'assistant',
+          parts: [{ type: 'text', text: 'private response text' }],
+        },
+        finishReason: 'stop',
+        isAbort: false,
+        isDisconnect: false,
+        isError: false,
+      })
+      chatOptions.onError?.(new TypeError('Failed to fetch private browser response'))
     })
-    chatOptions.onError?.(new TypeError('Failed to fetch private browser response'))
 
     expect(infoSpy).toHaveBeenCalledTimes(1)
     expect(infoSpy.mock.calls[0]).toHaveLength(1)
@@ -189,89 +268,139 @@ describe('AMA page', () => {
       retryable: true,
     })
     expect(JSON.stringify(infoSpy.mock.calls)).not.toContain('private')
-    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain('browser failure')
+    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain('browser response')
 
     infoSpy.mockRestore()
     errorSpy.mockRestore()
   })
 
   it.each([
-    [
-      'length',
-      'answer',
-      {
-        title: 'Response truncated',
-        description: 'The response reached its length limit. Try a narrower question.',
-      },
-    ],
-    [
-      'content-filter',
-      'partial answer',
-      {
-        title: 'Response filtered',
-        description: 'The provider stopped this response. Try rephrasing your question.',
-      },
-    ],
+    ['length', 'Response truncated — reached the length limit.'],
+    ['content-filter', 'Response filtered — the provider stopped this response.'],
+  ] as const)(
+    'renders an inline truncation badge for %s completion',
+    (finishReason, expectedCopy) => {
+      mockChatReturn({
+        messages: [
+          {
+            id: 'user-1',
+            role: 'user',
+            parts: [{ type: 'text', text: 'Tell me everything' }],
+          },
+          {
+            id: 'assistant-outcome',
+            role: 'assistant',
+            parts: [{ type: 'text', text: 'Partial answer' }],
+          },
+        ],
+      })
+
+      render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+      const chatOptions = useChatMock.mock.calls.at(-1)?.[0] as {
+        onFinish?: (event: {
+          message: {
+            id: string
+            role: 'assistant'
+            parts: Array<{ type: 'text'; text: string }>
+          }
+          finishReason?: 'length' | 'content-filter'
+          isAbort: boolean
+          isDisconnect: boolean
+          isError: boolean
+        }) => void
+      }
+
+      act(() => {
+        chatOptions.onFinish?.({
+          message: {
+            id: 'assistant-outcome',
+            role: 'assistant',
+            parts: [{ type: 'text', text: 'Partial answer' }],
+          },
+          finishReason,
+          isAbort: false,
+          isDisconnect: false,
+          isError: false,
+        })
+      })
+
+      expect(screen.getByText(new RegExp(expectedCopy))).toBeInTheDocument()
+      expect(toastMock).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each([
     [
       'error',
       'partial answer',
-      {
-        title: 'Response interrupted',
-        description: 'The model response could not be completed. Please retry.',
-        variant: 'destructive',
-      },
+      'Response interrupted',
+      'The model response could not be completed. Please retry.',
     ],
     [
       'stop',
       '   ',
-      {
-        title: 'No answer generated',
-        description: 'The model did not produce a usable answer. Please retry.',
-        variant: 'destructive',
-      },
+      'No answer generated',
+      'The model did not produce a usable answer. Please retry.',
     ],
     [
       undefined,
       'partial answer',
-      {
-        title: 'Response interrupted',
-        description: 'The response ended before its completion status arrived. Please retry.',
-        variant: 'destructive',
-      },
+      'Response interrupted',
+      'The response ended before its completion status arrived. Please retry.',
     ],
-  ] as const)('explains the %s completion outcome', (finishReason, text, expectedToast) => {
-    render(<AMAPage />)
+  ] as const)(
+    'renders an inline alert for %s completion outcome',
+    (finishReason, text, expectedTitle, expectedDescription) => {
+      mockChatReturn({
+        messages: [
+          {
+            id: 'user-1',
+            role: 'user',
+            parts: [{ type: 'text', text: 'Tell me about your work' }],
+          },
+        ],
+      })
 
-    const chatOptions = useChatMock.mock.calls.at(-1)?.[0] as {
-      onFinish?: (event: {
-        message: {
-          id: string
-          role: 'assistant'
-          parts: Array<{ type: 'text'; text: string }>
-        }
-        finishReason?: 'stop' | 'length' | 'content-filter' | 'error'
-        isAbort: boolean
-        isDisconnect: boolean
-        isError: boolean
-      }) => void
-    }
-    chatOptions.onFinish?.({
-      message: {
-        id: 'assistant-outcome',
-        role: 'assistant',
-        parts: [{ type: 'text', text }],
-      },
-      finishReason,
-      isAbort: false,
-      isDisconnect: false,
-      isError: false,
-    })
+      render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
-    expect(toastMock).toHaveBeenCalledWith(expectedToast)
-  })
+      const chatOptions = useChatMock.mock.calls.at(-1)?.[0] as {
+        onFinish?: (event: {
+          message: {
+            id: string
+            role: 'assistant'
+            parts: Array<{ type: 'text'; text: string }>
+          }
+          finishReason?: 'stop' | 'error'
+          isAbort: boolean
+          isDisconnect: boolean
+          isError: boolean
+        }) => void
+      }
+
+      act(() => {
+        chatOptions.onFinish?.({
+          message: {
+            id: 'assistant-outcome',
+            role: 'assistant',
+            parts: [{ type: 'text', text }],
+          },
+          finishReason,
+          isAbort: false,
+          isDisconnect: false,
+          isError: false,
+        })
+      })
+
+      const alert = screen.getByRole('alert')
+      expect(alert).toHaveTextContent(expectedTitle)
+      expect(alert).toHaveTextContent(expectedDescription)
+      expect(within(alert).getByRole('button', { name: 'Retry' })).toBeInTheDocument()
+    },
+  )
 
   it('does not report a user-initiated abort as an error', () => {
-    render(<AMAPage />)
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
     const chatOptions = useChatMock.mock.calls.at(-1)?.[0] as {
       onFinish?: (event: {
@@ -286,22 +415,26 @@ describe('AMA page', () => {
         isError: boolean
       }) => void
     }
-    chatOptions.onFinish?.({
-      message: {
-        id: 'assistant-aborted',
-        role: 'assistant',
-        parts: [{ type: 'text', text: 'partial answer' }],
-      },
-      isAbort: true,
-      isDisconnect: false,
-      isError: false,
+
+    act(() => {
+      chatOptions.onFinish?.({
+        message: {
+          id: 'assistant-aborted',
+          role: 'assistant',
+          parts: [{ type: 'text', text: 'partial answer' }],
+        },
+        isAbort: true,
+        isDisconnect: false,
+        isError: false,
+      })
     })
 
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(toastMock).not.toHaveBeenCalled()
   })
 
   it('shows the server-side storage and sensitive-information notice', () => {
-    render(<AMAPage />)
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
     expect(
       screen.getByText(
@@ -311,44 +444,14 @@ describe('AMA page', () => {
     expect(screen.getByText(/Do not submit sensitive personal information/)).toBeInTheDocument()
   })
 
-  it('preserves assistant soft line breaks for terminal-style local messages', () => {
-    useChatMock.mockReturnValue({
-      status: 'ready',
-      error: undefined,
-      clearError: clearErrorMock,
-      regenerate: regenerateMock,
-      sendMessage: sendMessageMock,
-      setMessages: setMessagesMock,
-      stop: stopMock,
-      messages: [
-        {
-          id: 'initial',
-          role: 'assistant',
-          parts: [
-            {
-              type: 'text',
-              text: 'segov@terminal:~$ ./ama \nAsk me anything about my work and projects.',
-            },
-          ],
-        },
-      ],
+  it('renders assistant markdown headings, bold text, and code blocks with copy button', async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextMock },
+      configurable: true,
     })
 
-    const { container } = render(<AMAPage />)
-
-    expect(container.querySelector('.ama-markdown')).toHaveClass('whitespace-pre-line')
-    expect(screen.getByText(/Ask me anything about my work and projects/)).toBeInTheDocument()
-  })
-
-  it('renders assistant markdown headings and bold text semantically', () => {
-    useChatMock.mockReturnValue({
-      status: 'ready',
-      error: undefined,
-      clearError: clearErrorMock,
-      regenerate: regenerateMock,
-      sendMessage: sendMessageMock,
-      setMessages: setMessagesMock,
-      stop: stopMock,
+    mockChatReturn({
       messages: [
         {
           id: 'assistant-1',
@@ -356,30 +459,29 @@ describe('AMA page', () => {
           parts: [
             {
               type: 'text',
-              text: '## Career\n\nJonathan builds **AI tools** for developers.',
+              text: '## Career\n\nJonathan builds **AI tools** for developers.\n\n```ts\nconst answer = 42\n```',
             },
           ],
         },
       ],
     })
 
-    render(<AMAPage />)
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
     expect(screen.getByRole('heading', { level: 2, name: 'Career' })).toBeInTheDocument()
     expect(screen.queryByText('## Career')).not.toBeInTheDocument()
     expect(screen.getByText('AI tools').closest('strong')).toBeInTheDocument()
     expect(screen.queryByText('**AI tools**')).not.toBeInTheDocument()
+    expect(screen.getByText('ts')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Copy code' }))
+    await waitFor(() => {
+      expect(writeTextMock).toHaveBeenCalledWith('const answer = 42')
+    })
   })
 
-  it('strips assistant markdown images, skips raw HTML, blocks unsafe hrefs, and sets external link attributes', () => {
-    useChatMock.mockReturnValue({
-      status: 'ready',
-      error: undefined,
-      clearError: clearErrorMock,
-      regenerate: regenerateMock,
-      sendMessage: sendMessageMock,
-      setMessages: setMessagesMock,
-      stop: stopMock,
+  it('strips images, skips raw HTML, blocks unsafe hrefs, renders internal /blog links, and renders inline GitHub pills only', () => {
+    mockChatReturn({
       messages: [
         {
           id: 'assistant-1',
@@ -387,26 +489,69 @@ describe('AMA page', () => {
           parts: [
             {
               type: 'text',
-              text: '![private](https://example.com/private.png)\n\n<span data-testid="raw-html">raw</span>\n\n[bad link](javascript:alert(1))\n\n[GitHub](https://github.com/jsegov)\n\n[Career](/career)',
+              text: [
+                '![private](https://example.com/private.png)',
+                '<span data-testid="raw-html">raw</span>',
+                '[bad link](javascript:alert(1))',
+                '[data link](data:text/html,evil)',
+                '[proto rel](//evil.example.com/phish)',
+                '[GitHub Profile](https://github.com/jsegov)',
+                '[segov-dev](https://github.com/jsegov/segov-dev)',
+                'https://github.com/jsegov/orbit-cli',
+                '[GitHub Features](https://github.com/features)',
+                '[GitHub Pricing](https://github.com/pricing)',
+                '[External Docs](https://example.com/docs)',
+                '[Blog](/blog)',
+              ].join('\n\n'),
             },
           ],
         },
       ],
     })
 
-    render(<AMAPage />)
+    const { container } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
     expect(screen.queryByRole('img', { name: 'private' })).not.toBeInTheDocument()
     expect(screen.queryByTestId('raw-html')).not.toBeInTheDocument()
-    const unsafeAnchor = screen.getByText(/bad link/).closest('a')
-    expect(unsafeAnchor).toBeNull()
-    const externalAnchor = screen.getByRole('link', { name: 'GitHub' })
-    expect(externalAnchor).toHaveAttribute('href', 'https://github.com/jsegov')
-    expect(externalAnchor).toHaveAttribute('target', '_blank')
-    expect(externalAnchor).toHaveAttribute('rel', 'noopener noreferrer')
-    const internalAnchor = screen.getByRole('link', { name: 'Career' })
-    expect(internalAnchor).toHaveAttribute('href', '/career')
-    expect(internalAnchor).not.toHaveAttribute('target')
+    expect(screen.getByText(/bad link/).closest('a')).toBeNull()
+    expect(screen.getByText(/data link/).closest('a')).toBeNull()
+    expect(screen.getByText(/proto rel/).closest('a')).toBeNull()
+
+    const profilePill = screen.getByRole('link', { name: 'GitHub Profile' })
+    expect(profilePill).toHaveAttribute('href', 'https://github.com/jsegov')
+    expect(profilePill).toHaveAttribute('target', '_blank')
+    expect(profilePill).toHaveAttribute('rel', 'noopener noreferrer')
+    expect(profilePill).toHaveAttribute('data-github-pill', 'true')
+
+    const repoPill = screen.getByRole('link', { name: 'segov-dev' })
+    expect(repoPill).toHaveAttribute('href', 'https://github.com/jsegov/segov-dev')
+    expect(repoPill).toHaveAttribute('data-github-pill', 'true')
+
+    const condensedRepoPill = screen.getByRole('link', { name: 'jsegov/orbit-cli' })
+    expect(condensedRepoPill).toHaveAttribute('href', 'https://github.com/jsegov/orbit-cli')
+    expect(condensedRepoPill).toHaveAttribute('data-github-pill', 'true')
+
+    // Reserved GitHub paths render as normal external links, NOT GitHub pills.
+    const featuresLink = screen.getByRole('link', { name: 'GitHub Features' })
+    expect(featuresLink).toHaveAttribute('href', 'https://github.com/features')
+    expect(featuresLink).not.toHaveAttribute('data-github-pill')
+
+    const pricingLink = screen.getByRole('link', { name: 'GitHub Pricing' })
+    expect(pricingLink).toHaveAttribute('href', 'https://github.com/pricing')
+    expect(pricingLink).not.toHaveAttribute('data-github-pill')
+
+    const externalDocs = screen.getByRole('link', { name: 'External Docs' })
+    expect(externalDocs).toHaveAttribute('href', 'https://example.com/docs')
+    expect(externalDocs).toHaveAttribute('target', '_blank')
+    expect(externalDocs).toHaveAttribute('rel', 'noopener noreferrer')
+    expect(externalDocs).not.toHaveAttribute('data-github-pill')
+
+    const blogLink = screen.getByRole('link', { name: 'Blog' })
+    expect(blogLink).toHaveAttribute('href', '/blog')
+    expect(blogLink).not.toHaveAttribute('target')
+
+    // Inline pills only — no extracted footer repo-card row duplicating the 3 pills.
+    expect(container.querySelectorAll('[data-github-pill="true"]')).toHaveLength(3)
   })
 
   it('submits user prompt through useChat sendMessage and clears input immediately', async () => {
@@ -418,27 +563,46 @@ describe('AMA page', () => {
         }),
     )
 
-    render(<AMAPage />)
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
-    const input = screen.getByRole('textbox')
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
     fireEvent.change(input, { target: { value: 'Tell me about your work.' } })
     fireEvent.submit(input.closest('form')!)
 
     expect(sendMessageMock).toHaveBeenCalledWith({ text: 'Tell me about your work.' })
     expect(input).toHaveValue('')
 
-    resolveSend()
+    await act(async () => {
+      resolveSend()
+    })
   })
 
-  it('exposes a semantic h1 heading and supports submitting via the Send button', () => {
-    render(<AMAPage />)
+  it('restores the user draft when sendMessage rejects before appending a turn', async () => {
+    sendMessageMock.mockRejectedValueOnce(new TypeError('Failed to fetch'))
 
-    expect(screen.getByRole('heading', { level: 1, name: 'Ask Me Anything' })).toBeInTheDocument()
+    mockChatReturn({ messages: [] })
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    fireEvent.change(input, { target: { value: 'Draft that should survive failure' } })
+    fireEvent.submit(input.closest('form')!)
+
+    await waitFor(() => {
+      expect(input).toHaveValue('Draft that should survive failure')
+    })
+    expect(screen.getByRole('alert')).toHaveTextContent('Connection interrupted')
+  })
+
+  it('exposes semantic h1 with intro name and supports submitting via the Send button', () => {
+    mockChatReturn({ messages: [] })
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    expect(screen.getByRole('heading', { level: 1, name: 'Jonathan Segovia' })).toBeInTheDocument()
 
     const sendButton = screen.getByRole('button', { name: 'Send' })
     expect(sendButton).toBeDisabled()
 
-    const input = screen.getByRole('textbox')
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
     fireEvent.change(input, { target: { value: 'Tell me about your projects.' } })
     expect(sendButton).toBeEnabled()
 
@@ -448,8 +612,27 @@ describe('AMA page', () => {
     expect(input).toHaveValue('')
   })
 
-  it('names the prompt and announces completed responses without announcing streamed tokens', () => {
-    const { rerender } = render(<AMAPage />)
+  it('shows a character counter near the limit and refuses over-limit sends without clearing draft', () => {
+    mockChatReturn({ messages: [] })
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    const nearLimit = 'a'.repeat(6_600)
+    fireEvent.change(input, { target: { value: nearLimit } })
+    expect(screen.getByText(/6,600\/8,000/)).toBeInTheDocument()
+
+    const overLimit = 'a'.repeat(8_050)
+    fireEvent.change(input, { target: { value: overLimit } })
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+
+    fireEvent.submit(input.closest('form')!)
+    expect(sendMessageMock).not.toHaveBeenCalled()
+    expect(input).toHaveValue(overLimit)
+    expect(screen.getByRole('alert')).toHaveTextContent('Message too long')
+  })
+
+  it('names the prompt and announces completed responses via a single polite status region', () => {
+    const { rerender } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
     expect(screen.getByRole('textbox', { name: 'Ask a question' })).toBeInTheDocument()
     expect(screen.getByRole('status')).toBeEmptyDOMElement()
     const chatState = useChatMock.mock.results.at(-1)?.value
@@ -459,7 +642,7 @@ describe('AMA page', () => {
       status: 'streaming',
       messages: [{ id: 'answer', role: 'assistant', parts: [{ type: 'text', text: 'Partial' }] }],
     })
-    rerender(<AMAPage />)
+    rerender(<AmaWorkspace intro={INTRO_FIXTURE} />)
     expect(screen.getByRole('region', { name: 'Conversation' })).toHaveTextContent('Partial')
     expect(screen.getByRole('status')).toBeEmptyDOMElement()
 
@@ -481,36 +664,45 @@ describe('AMA page', () => {
     expect(screen.getByRole('status')).toHaveAttribute('aria-live', 'polite')
   })
 
-  it('shows a toast when the chat hook reports an error', () => {
-    useChatMock.mockReturnValue({
-      status: 'ready',
+  it('shows an inline alert when the chat hook reports a retryable error or invalid_request', () => {
+    mockChatReturn({
       error: new Error('AMA_ERROR:timeout'),
-      clearError: clearErrorMock,
-      regenerate: regenerateMock,
-      sendMessage: sendMessageMock,
-      setMessages: setMessagesMock,
-      stop: stopMock,
-      messages: [],
+      messages: [
+        {
+          id: 'user-1',
+          role: 'user',
+          parts: [{ type: 'text', text: 'Tell me about your work' }],
+        },
+      ],
     })
 
-    render(<AMAPage />)
+    const { rerender } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
-    expect(toastMock).toHaveBeenCalledWith({
-      title: 'Response timed out',
-      description: 'The model took too long to respond. Please retry.',
-      variant: 'destructive',
+    const timeoutAlert = screen.getByRole('alert')
+    expect(timeoutAlert).toHaveTextContent('Response timed out')
+    expect(timeoutAlert).toHaveTextContent('The model took too long to respond. Please retry.')
+    expect(within(timeoutAlert).getByRole('button', { name: 'Retry' })).toBeInTheDocument()
+
+    mockChatReturn({
+      error: new Error('AMA_ERROR:invalid_request'),
+      messages: [
+        {
+          id: 'user-1',
+          role: 'user',
+          parts: [{ type: 'text', text: 'Tell me about your work' }],
+        },
+      ],
     })
+    rerender(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    const invalidAlert = screen.getByRole('alert')
+    expect(invalidAlert).toHaveTextContent('Conversation could not be processed')
+    expect(within(invalidAlert).getByRole('button', { name: 'New chat' })).toBeInTheDocument()
   })
 
-  it('does not render the processing placeholder for assistant messages without text parts', () => {
-    useChatMock.mockReturnValue({
+  it('does not render empty assistant bubbles for tool-only parts', () => {
+    mockChatReturn({
       status: 'streaming',
-      error: undefined,
-      clearError: clearErrorMock,
-      regenerate: regenerateMock,
-      sendMessage: sendMessageMock,
-      setMessages: setMessagesMock,
-      stop: stopMock,
       messages: [
         {
           id: 'assistant-1',
@@ -527,68 +719,31 @@ describe('AMA page', () => {
       ],
     })
 
-    render(<AMAPage />)
+    const { container } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
     expect(screen.queryByText('segov@terminal:~$ processing...')).not.toBeInTheDocument()
+    expect(container.querySelector('[data-message-role="assistant"]')).toBeNull()
   })
 
-  it('submits prompt suggestions through useChat sendMessage', () => {
-    useChatMock.mockReturnValue({
-      status: 'ready',
-      error: undefined,
-      clearError: clearErrorMock,
-      regenerate: regenerateMock,
-      sendMessage: sendMessageMock,
-      setMessages: setMessagesMock,
-      stop: stopMock,
-      messages: [
-        {
-          id: 'initial',
-          role: 'assistant',
-          parts: [
-            {
-              type: 'text',
-              text: 'segov@terminal:~$ ./ama \nAsk me anything about my work and projects.',
-            },
-          ],
-        },
-      ],
+  it('submits starter prompt cards through useChat sendMessage', () => {
+    mockChatReturn({ messages: [] })
+
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    fireEvent.click(screen.getByRole('button', { name: /Career & experience/i }))
+
+    expect(sendMessageMock).toHaveBeenCalledWith({
+      text: 'Walk me through your career history, roles, and key skills.',
     })
-
-    render(<AMAPage />)
-
-    fireEvent.click(screen.getByText('Tell me about your career'))
-
-    expect(sendMessageMock).toHaveBeenCalledWith({ text: 'Tell me about your career' })
   })
 
-  it('handles help locally without mutating useChat history, storage, or Retry state', () => {
-    useChatMock.mockReturnValue({
-      status: 'ready',
-      error: undefined,
-      clearError: clearErrorMock,
-      regenerate: regenerateMock,
-      sendMessage: sendMessageMock,
-      setMessages: setMessagesMock,
-      stop: stopMock,
-      messages: [
-        {
-          id: 'initial',
-          role: 'assistant',
-          parts: [
-            {
-              type: 'text',
-              text: 'segov@terminal:~$ ./ama \nAsk me anything about my work and projects.',
-            },
-          ],
-        },
-      ],
-    })
+  it('handles /help locally without mutating useChat history or storage and clears via New chat', () => {
+    mockChatReturn({ messages: [] })
 
-    render(<AMAPage />)
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
-    const input = screen.getByRole('textbox')
-    fireEvent.change(input, { target: { value: 'help' } })
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    fireEvent.change(input, { target: { value: '/help' } })
     fireEvent.submit(input.closest('form')!)
 
     expect(input).toHaveValue('')
@@ -596,19 +751,19 @@ describe('AMA page', () => {
     expect(setMessagesMock).not.toHaveBeenCalled()
     expect(window.localStorage.getItem(storageKey)).toBeNull()
     expect(screen.getByRole('region', { name: 'Conversation' })).toHaveTextContent('Commands:')
+    expect(screen.getByRole('region', { name: 'Conversation' })).toHaveTextContent('/clear')
     expect(screen.getByRole('status')).toHaveTextContent('Commands:')
-    expect(screen.getByRole('button', { name: /retry/i })).toBeDisabled()
-    expect(screen.getByRole('button', { name: /clear/i })).toBeEnabled()
 
-    fireEvent.click(screen.getByRole('button', { name: /clear/i }))
+    const newChatButton = screen.getByRole('button', { name: 'New chat' })
+    fireEvent.click(newChatButton)
     expect(screen.getByRole('region', { name: 'Conversation' })).not.toHaveTextContent('Commands:')
   })
 
-  it('keeps local retry error output out of useChat history', () => {
-    render(<AMAPage />)
+  it('keeps local /retry error output out of useChat history when there is no prior prompt', () => {
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
-    const input = screen.getByRole('textbox')
-    fireEvent.change(input, { target: { value: 'retry' } })
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    fireEvent.change(input, { target: { value: '/retry' } })
     fireEvent.submit(input.closest('form')!)
 
     expect(regenerateMock).not.toHaveBeenCalled()
@@ -617,110 +772,62 @@ describe('AMA page', () => {
     expect(screen.getByRole('region', { name: 'Conversation' })).toHaveTextContent(
       'No previous prompt to retry.',
     )
-    expect(screen.getByRole('button', { name: /retry/i })).toBeDisabled()
   })
 
-  it('clears local session state with clear command', () => {
+  it('clears local session state with /clear and /reset commands', () => {
     window.localStorage.setItem(storageKey, JSON.stringify([{ id: 'saved' }]))
-    render(<AMAPage />)
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
-    const input = screen.getByRole('textbox')
-    fireEvent.change(input, { target: { value: 'clear' } })
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    fireEvent.change(input, { target: { value: '/clear' } })
     fireEvent.submit(input.closest('form')!)
 
     expect(window.localStorage.getItem(storageKey)).toBeNull()
-    expect(setMessagesMock).toHaveBeenCalledWith([
-      expect.objectContaining({
-        id: 'initial',
-        role: 'assistant',
-      }),
-    ])
-  })
+    expect(setMessagesMock).toHaveBeenCalledWith([])
 
-  it('stops an active response from the visible control', () => {
-    useChatMock.mockReturnValue({
-      status: 'streaming',
-      error: undefined,
-      clearError: clearErrorMock,
-      regenerate: regenerateMock,
-      sendMessage: sendMessageMock,
-      setMessages: setMessagesMock,
-      stop: stopMock,
-      messages: [
-        {
-          id: 'user-1',
-          role: 'user',
-          parts: [{ type: 'text', text: 'Tell me about work' }],
-        },
-      ],
-    })
-
-    render(<AMAPage />)
-    fireEvent.click(screen.getByRole('button', { name: /stop/i }))
-
-    expect(stopMock).toHaveBeenCalled()
-  })
-
-  it('disables text input while a response is active', () => {
-    useChatMock.mockReturnValue({
-      status: 'streaming',
-      error: undefined,
-      clearError: clearErrorMock,
-      regenerate: regenerateMock,
-      sendMessage: sendMessageMock,
-      setMessages: setMessagesMock,
-      stop: stopMock,
-      messages: [
-        {
-          id: 'user-1',
-          role: 'user',
-          parts: [{ type: 'text', text: 'Tell me about work' }],
-        },
-      ],
-    })
-
-    render(<AMAPage />)
-
-    expect(screen.getByRole('textbox')).toBeDisabled()
-  })
-
-  it('regenerates the previous response from retry command', () => {
-    useChatMock.mockReturnValue({
-      status: 'ready',
-      error: undefined,
-      clearError: clearErrorMock,
-      regenerate: regenerateMock,
-      sendMessage: sendMessageMock,
-      setMessages: setMessagesMock,
-      stop: stopMock,
-      messages: [
-        {
-          id: 'user-1',
-          role: 'user',
-          parts: [{ type: 'text', text: 'Tell me about work' }],
-        },
-      ],
-    })
-
-    render(<AMAPage />)
-
-    const input = screen.getByRole('textbox')
-    fireEvent.change(input, { target: { value: 'retry' } })
+    setMessagesMock.mockClear()
+    fireEvent.change(input, { target: { value: '/reset' } })
     fireEvent.submit(input.closest('form')!)
+    expect(setMessagesMock).toHaveBeenCalledWith([])
+  })
 
-    expect(regenerateMock).toHaveBeenCalled()
+  it('passes bare English words through to sendMessage instead of intercepting as local commands', () => {
+    mockChatReturn({ messages: [] })
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    for (const bareWord of ['help', 'clear', 'reset', 'retry', 'again', 'stop']) {
+      sendMessageMock.mockClear()
+      fireEvent.change(input, { target: { value: bareWord } })
+      fireEvent.submit(input.closest('form')!)
+      expect(sendMessageMock).toHaveBeenCalledWith({ text: bareWord })
+    }
+  })
+
+  it('opens keyboard-navigable slash command palette when typing / and executes selected command', () => {
+    mockChatReturn({ messages: [] })
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    fireEvent.change(input, { target: { value: '/' } })
+
+    const listbox = screen.getByRole('listbox', { name: 'Slash commands' })
+    expect(within(listbox).getAllByRole('option')).toHaveLength(4)
+
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(screen.queryByRole('listbox', { name: 'Slash commands' })).not.toBeInTheDocument()
+
+    fireEvent.change(input, { target: { value: '/he' } })
+    expect(screen.getByRole('listbox', { name: 'Slash commands' })).toBeInTheDocument()
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    expect(screen.getByRole('region', { name: 'Conversation' })).toHaveTextContent('Commands:')
     expect(sendMessageMock).not.toHaveBeenCalled()
   })
 
-  it('clears stale errors before retrying from the visible control', () => {
-    useChatMock.mockReturnValue({
-      status: 'ready',
-      error: new Error('chat unavailable'),
-      clearError: clearErrorMock,
-      regenerate: regenerateMock,
-      sendMessage: sendMessageMock,
-      setMessages: setMessagesMock,
-      stop: stopMock,
+  it('keeps textarea enabled while streaming, morphs Send to Stop, and supports Escape and /stop', () => {
+    mockChatReturn({
+      status: 'streaming',
       messages: [
         {
           id: 'user-1',
@@ -730,12 +837,84 @@ describe('AMA page', () => {
       ],
     })
 
-    render(<AMAPage />)
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
-    fireEvent.click(screen.getByRole('button', { name: /retry/i }))
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    expect(input).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Send' })).not.toBeInTheDocument()
+
+    const stopButton = screen.getByRole('button', { name: 'Stop' })
+    fireEvent.click(stopButton)
+    expect(stopMock).toHaveBeenCalledTimes(1)
+
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(stopMock).toHaveBeenCalledTimes(2)
+
+    fireEvent.change(input, { target: { value: '/stop' } })
+    fireEvent.submit(input.closest('form')!)
+    expect(stopMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('regenerates the previous response from /retry and /again commands', () => {
+    mockChatReturn({
+      messages: [
+        {
+          id: 'user-1',
+          role: 'user',
+          parts: [{ type: 'text', text: 'Tell me about work' }],
+        },
+      ],
+    })
+
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    fireEvent.change(input, { target: { value: '/retry' } })
+    fireEvent.submit(input.closest('form')!)
+
+    expect(regenerateMock).toHaveBeenCalledTimes(1)
+    expect(sendMessageMock).not.toHaveBeenCalled()
+
+    fireEvent.change(input, { target: { value: '/again' } })
+    fireEvent.submit(input.closest('form')!)
+    expect(regenerateMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('clears stale errors before retrying from the visible Retry control', () => {
+    mockChatReturn({
+      error: new Error('chat unavailable'),
+      messages: [
+        {
+          id: 'user-1',
+          role: 'user',
+          parts: [{ type: 'text', text: 'Tell me about work' }],
+        },
+      ],
+    })
+
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
 
     expect(clearErrorMock).toHaveBeenCalled()
     expect(regenerateMock).toHaveBeenCalled()
+  })
+
+  it('focuses the composer via / and Cmd/Ctrl+K shortcuts', () => {
+    mockChatReturn({ messages: [] })
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    expect(input).not.toHaveFocus()
+
+    fireEvent.keyDown(window, { key: '/' })
+    expect(input).toHaveFocus()
+
+    input.blur()
+    expect(input).not.toHaveFocus()
+
+    fireEvent.keyDown(window, { key: 'k', metaKey: true })
+    expect(input).toHaveFocus()
   })
 
   it('loads stored text messages on mount', async () => {
@@ -748,14 +927,59 @@ describe('AMA page', () => {
     ]
     window.localStorage.setItem(storageKey, JSON.stringify(storedMessages))
 
-    render(<AMAPage />)
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
     await waitFor(() => {
       expect(setMessagesMock).toHaveBeenCalledWith(storedMessages)
     })
   })
 
-  it('migrates the legacy saved greeting during localStorage hydration', async () => {
+  it('strips legacy initial and terminal greetings during localStorage migration', async () => {
+    window.localStorage.setItem(
+      storageKey,
+      JSON.stringify([
+        {
+          id: 'initial',
+          role: 'assistant',
+          parts: [
+            {
+              type: 'text',
+              text: 'segov@terminal:~$ ./ama \nAsk me anything about Jonathan.',
+            },
+          ],
+        },
+        {
+          id: 'legacy-greeting',
+          role: 'assistant',
+          parts: [
+            {
+              type: 'text',
+              text: 'segov@terminal:~$ ./ama \nAsk me anything about my work and projects.',
+            },
+          ],
+        },
+        {
+          id: 'real-user',
+          role: 'user',
+          parts: [{ type: 'text', text: 'Keep this message' }],
+        },
+      ]),
+    )
+
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    await waitFor(() => {
+      expect(setMessagesMock).toHaveBeenCalledWith([
+        {
+          id: 'real-user',
+          role: 'user',
+          parts: [{ type: 'text', text: 'Keep this message' }],
+        },
+      ])
+    })
+  })
+
+  it('clears storage to empty array when only a legacy greeting or corrupt JSON is stored', async () => {
     window.localStorage.setItem(
       storageKey,
       JSON.stringify([
@@ -772,56 +996,39 @@ describe('AMA page', () => {
       ]),
     )
 
-    render(<AMAPage />)
+    const { unmount } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
     await waitFor(() => {
-      expect(setMessagesMock).toHaveBeenCalledWith([
-        {
-          id: 'initial',
-          role: 'assistant',
-          parts: [
-            {
-              type: 'text',
-              text: 'segov@terminal:~$ ./ama \nAsk me anything about my work and projects.',
-            },
-          ],
-        },
-      ])
+      expect(setMessagesMock).toHaveBeenCalledWith([])
     })
-  })
+    unmount()
 
-  it('ignores corrupt stored messages', async () => {
+    setMessagesMock.mockClear()
     window.localStorage.setItem(storageKey, '{bad json')
 
-    render(<AMAPage />)
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
     await waitFor(() => {
-      expect(setMessagesMock).toHaveBeenCalledWith([
-        expect.objectContaining({
-          id: 'initial',
-          role: 'assistant',
-        }),
-      ])
+      expect(setMessagesMock).toHaveBeenCalledWith([])
     })
   })
 
-  it('keeps chat and clear working when access to localStorage is blocked, with one notice', () => {
+  it('keeps chat and New chat working when access to localStorage is blocked, with one notice', () => {
     Object.defineProperty(window, 'localStorage', {
       configurable: true,
       get: () => {
         throw new DOMException('Storage is blocked', 'SecurityError')
       },
     })
-    render(<AMAPage />)
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
     const input = screen.getByRole('textbox', { name: 'Ask a question' })
     fireEvent.change(input, { target: { value: 'Tell me about your work' } })
     fireEvent.submit(input.closest('form')!)
     expect(sendMessageMock).toHaveBeenCalledWith({ text: 'Tell me about your work' })
-    fireEvent.click(screen.getByRole('button', { name: 'Clear' }))
-    expect(setMessagesMock).toHaveBeenCalledWith([
-      expect.objectContaining({ id: 'initial', role: 'assistant' }),
-    ])
+
+    fireEvent.click(screen.getByRole('button', { name: 'New chat' }))
+    expect(setMessagesMock).toHaveBeenCalledWith([])
     expect(
       toastMock.mock.calls.filter(([notice]) => notice.title === 'Local history unavailable'),
     ).toHaveLength(1)
@@ -834,26 +1041,18 @@ describe('AMA page', () => {
     vi.spyOn(window.localStorage, 'removeItem').mockImplementation(() => {
       throw new DOMException('Storage is blocked', 'SecurityError')
     })
-    render(<AMAPage />)
-    fireEvent.click(screen.getByRole('button', { name: 'Clear' }))
 
-    expect(setMessagesMock).toHaveBeenCalledWith([
-      expect.objectContaining({ id: 'initial', role: 'assistant' }),
-    ])
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+    fireEvent.click(screen.getByRole('button', { name: 'New chat' }))
+
+    expect(setMessagesMock).toHaveBeenCalledWith([])
     expect(
       toastMock.mock.calls.filter(([notice]) => notice.title === 'Local history unavailable'),
     ).toHaveLength(1)
   })
 
   it('does not persist tool parts to local storage or strip live message state', async () => {
-    useChatMock.mockReturnValue({
-      status: 'ready',
-      error: undefined,
-      clearError: clearErrorMock,
-      regenerate: regenerateMock,
-      sendMessage: sendMessageMock,
-      setMessages: setMessagesMock,
-      stop: stopMock,
+    mockChatReturn({
       messages: [
         {
           id: 'assistant-1',
@@ -871,7 +1070,7 @@ describe('AMA page', () => {
       ],
     })
 
-    render(<AMAPage />)
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
     await waitFor(() => {
       const persistedMessages = JSON.parse(window.localStorage.getItem(storageKey) ?? '[]')
@@ -892,20 +1091,13 @@ describe('AMA page', () => {
     })
   })
 
-  it('renders deterministic follow-up suggestions and sends them when clicked', () => {
-    useChatMock.mockReturnValue({
-      status: 'ready',
-      error: undefined,
-      clearError: clearErrorMock,
-      regenerate: regenerateMock,
-      sendMessage: sendMessageMock,
-      setMessages: setMessagesMock,
-      stop: stopMock,
+  it('renders deterministic deduplicated follow-up suggestions and sends them when clicked', () => {
+    mockChatReturn({
       messages: [
         {
           id: 'user-1',
           role: 'user',
-          parts: [{ type: 'text', text: 'Tell me about projects' }],
+          parts: [{ type: 'text', text: 'What are your most notable projects?' }],
         },
         {
           id: 'assistant-1',
@@ -915,22 +1107,21 @@ describe('AMA page', () => {
       ],
     })
 
-    render(<AMAPage />)
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
-    fireEvent.click(screen.getByText('Which of your projects use AI?'))
+    expect(screen.queryByText('What are your most notable projects?')).toBeInTheDocument()
+    const followUps = screen.getByTestId('follow-up-suggestions')
+    expect(
+      within(followUps).queryByText('What are your most notable projects?'),
+    ).not.toBeInTheDocument()
+
+    fireEvent.click(within(followUps).getByText('Which of your projects use AI?'))
 
     expect(sendMessageMock).toHaveBeenCalledWith({ text: 'Which of your projects use AI?' })
   })
 
   it('does not classify common ai substrings as project follow-ups', () => {
-    useChatMock.mockReturnValue({
-      status: 'ready',
-      error: undefined,
-      clearError: clearErrorMock,
-      regenerate: regenerateMock,
-      sendMessage: sendMessageMock,
-      setMessages: setMessagesMock,
-      stop: stopMock,
+    mockChatReturn({
       messages: [
         {
           id: 'user-1',
@@ -950,21 +1141,14 @@ describe('AMA page', () => {
       ],
     })
 
-    render(<AMAPage />)
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
     expect(screen.getByText('What backend or platform work have you done?')).toBeInTheDocument()
     expect(screen.queryByText('Which of your projects use AI?')).not.toBeInTheDocument()
   })
 
   it('does not classify work substrings as career follow-ups', () => {
-    useChatMock.mockReturnValue({
-      status: 'ready',
-      error: undefined,
-      clearError: clearErrorMock,
-      regenerate: regenerateMock,
-      sendMessage: sendMessageMock,
-      setMessages: setMessagesMock,
-      stop: stopMock,
+    mockChatReturn({
       messages: [
         {
           id: 'user-1',
@@ -984,7 +1168,7 @@ describe('AMA page', () => {
       ],
     })
 
-    render(<AMAPage />)
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
     expect(screen.getByText('Tell me about your career')).toBeInTheDocument()
     expect(
@@ -992,17 +1176,23 @@ describe('AMA page', () => {
     ).not.toBeInTheDocument()
   })
 
-  it('does not call /api/chat/wake on mount and wakes at most once after input focus and typing', () => {
+  it('does not call /api/chat/wake on mount and wakes at most once after focus and typing', async () => {
     const fetchMock = vi.mocked(globalThis.fetch)
 
-    render(<AMAPage />)
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
     expect(fetchMock).not.toHaveBeenCalled()
+    expect(screen.getByTestId('wake-readiness')).toHaveTextContent('standby')
 
     const input = screen.getByRole('textbox', { name: 'Ask a question' })
     fireEvent.focus(input)
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(fetchMock).toHaveBeenCalledWith('/api/chat/wake', { method: 'POST' })
+
+    await waitFor(() => {
+      expect(screen.getByTestId('wake-readiness')).toHaveTextContent('ready')
+      expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warmed')
+    })
 
     fireEvent.focus(input)
     fireEvent.change(input, { target: { value: 'Tell me about your career' } })
@@ -1010,10 +1200,10 @@ describe('AMA page', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
-  it('wakes once on first input change even without a prior focus event', () => {
+  it('wakes once on first input change even without a prior focus event', async () => {
     const fetchMock = vi.mocked(globalThis.fetch)
 
-    render(<AMAPage />)
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
     expect(fetchMock).not.toHaveBeenCalled()
 
     const input = screen.getByRole('textbox', { name: 'Ask a question' })
@@ -1022,40 +1212,336 @@ describe('AMA page', () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(fetchMock).toHaveBeenCalledWith('/api/chat/wake', { method: 'POST' })
+
+    await waitFor(() => {
+      expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warmed')
+    })
   })
 
-  it('wakes once when clicking a suggested prompt and does not re-wake on later input focus', () => {
+  it('wakes once when clicking a starter prompt and does not re-wake on later input focus', async () => {
     const fetchMock = vi.mocked(globalThis.fetch)
-    useChatMock.mockReturnValue({
-      status: 'ready',
-      error: undefined,
-      clearError: clearErrorMock,
-      regenerate: regenerateMock,
-      sendMessage: sendMessageMock,
-      setMessages: setMessagesMock,
-      stop: stopMock,
-      messages: [
-        {
-          id: 'initial',
-          role: 'assistant',
-          parts: [
-            {
-              type: 'text',
-              text: 'segov@terminal:~$ ./ama \nAsk me anything about my work and projects.',
-            },
-          ],
-        },
-      ],
-    })
+    mockChatReturn({ messages: [] })
 
-    render(<AMAPage />)
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
     expect(fetchMock).not.toHaveBeenCalled()
 
-    fireEvent.click(screen.getByText('Tell me about your career'))
+    fireEvent.click(screen.getByRole('button', { name: /Career & experience/i }))
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(fetchMock).toHaveBeenCalledWith('/api/chat/wake', { method: 'POST' })
 
     fireEvent.focus(screen.getByRole('textbox', { name: 'Ask a question' }))
     expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warmed')
+    })
+  })
+
+  it('handles 204, warming, and failed wake responses defensively and promotes warming to ready on stream finish', async () => {
+    // 1. 204 No Content -> skipped (ready)
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 204 }))
+    const { unmount } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    fireEvent.focus(screen.getByRole('textbox', { name: 'Ask a question' }))
+    await waitFor(() => {
+      expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'skipped')
+      expect(screen.getByTestId('wake-readiness')).toHaveTextContent('ready')
+    })
+    unmount()
+
+    // 2. warming -> transitions to warmed once a chat stream finishes cleanly
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ status: 'warming' }, { status: 200 }))
+    const { unmount: unmountWarming } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    fireEvent.focus(screen.getByRole('textbox', { name: 'Ask a question' }))
+    await waitFor(() => {
+      expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warming')
+      expect(screen.getByTestId('wake-readiness')).toHaveTextContent('warming…')
+    })
+
+    const onFinish = useChatMock.mock.calls.at(-1)?.[0].onFinish
+    act(() => {
+      onFinish({
+        message: {
+          id: 'assistant-warmed',
+          role: 'assistant',
+          parts: [{ type: 'text', text: 'Now ready!' }],
+        },
+        finishReason: 'stop',
+        isAbort: false,
+        isDisconnect: false,
+        isError: false,
+      })
+    })
+    expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warmed')
+    expect(screen.getByTestId('wake-readiness')).toHaveTextContent('ready')
+    unmountWarming()
+
+    // 3. Network failure -> failed (standby, no uncaught error or toast)
+    globalThis.fetch = vi.fn().mockRejectedValueOnce(new TypeError('Offline'))
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    fireEvent.focus(screen.getByRole('textbox', { name: 'Ask a question' }))
+    await waitFor(() => {
+      expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'failed')
+      expect(screen.getByTestId('wake-readiness')).toHaveTextContent('standby')
+    })
+    expect(toastMock).not.toHaveBeenCalled()
+  })
+
+  it('reveals intro in real time via requestAnimationFrame, keeps starters clickable, and persists sessionStorage flag', () => {
+    mockReducedMotion(false)
+    mockChatReturn({ messages: [] })
+
+    const rafCallbacks: FrameRequestCallback[] = []
+    const rafSpy = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((cb: FrameRequestCallback) => {
+        rafCallbacks.push(cb)
+        return rafCallbacks.length
+      })
+    const cancelSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => undefined)
+
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    const briefing = screen.getByTestId('intro-briefing')
+    expect(briefing).toHaveAttribute('data-intro-state', 'animating')
+    expect(screen.getByTestId('intro-live-layer')).toBeInTheDocument()
+
+    // Starter buttons are immediately enabled and never blocked during reveal.
+    expect(screen.getByRole('button', { name: /Career & experience/i })).toBeEnabled()
+
+    // Advance mid-animation then complete.
+    act(() => {
+      rafCallbacks.shift()?.(0)
+    })
+    expect(briefing).toHaveAttribute('data-intro-state', 'animating')
+
+    act(() => {
+      rafCallbacks.shift()?.(1500)
+    })
+    expect(briefing).toHaveAttribute('data-intro-state', 'complete')
+    expect(screen.queryByTestId('intro-live-layer')).not.toBeInTheDocument()
+    expect(window.sessionStorage.getItem(INTRO_SEEN_STORAGE_KEY)).toBe('1')
+
+    rafSpy.mockRestore()
+    cancelSpy.mockRestore()
+  })
+
+  it('skips intro animation on reduced-motion, existing sessionStorage flag, typing, or Escape', () => {
+    // 1. prefers-reduced-motion: reduce -> stays complete immediately
+    mockReducedMotion(true)
+    mockChatReturn({ messages: [] })
+    const { unmount: unmountReduced } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+    expect(screen.getByTestId('intro-briefing')).toHaveAttribute('data-intro-state', 'complete')
+    unmountReduced()
+
+    // 2. sessionStorage already seen -> stays complete even with motion enabled
+    mockReducedMotion(false)
+    window.sessionStorage.setItem(INTRO_SEEN_STORAGE_KEY, '1')
+    const { unmount: unmountSeen } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+    expect(screen.getByTestId('intro-briefing')).toHaveAttribute('data-intro-state', 'complete')
+    unmountSeen()
+
+    // 3. Escape skips active animation immediately
+    window.sessionStorage.clear()
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 1)
+    const cancelSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => undefined)
+
+    const { unmount: unmountEsc } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+    expect(screen.getByTestId('intro-briefing')).toHaveAttribute('data-intro-state', 'animating')
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.getByTestId('intro-briefing')).toHaveAttribute('data-intro-state', 'complete')
+    expect(window.sessionStorage.getItem(INTRO_SEEN_STORAGE_KEY)).toBe('1')
+    unmountEsc()
+
+    // 4. Typing into composer skips active animation immediately
+    window.sessionStorage.clear()
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+    expect(screen.getByTestId('intro-briefing')).toHaveAttribute('data-intro-state', 'animating')
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Ask a question' }), {
+      target: { value: 'Hi' },
+    })
+    expect(screen.getByTestId('intro-briefing')).toHaveAttribute('data-intro-state', 'complete')
+
+    rafSpy.mockRestore()
+    cancelSpy.mockRestore()
+  })
+
+  it('shows connecting phase and auto-promotes to waking after 2.5s before HTTP headers arrive', () => {
+    vi.useFakeTimers()
+    sendMessageMock.mockImplementationOnce(() => new Promise<void>(() => undefined))
+    mockChatReturn({ messages: [] })
+
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    fireEvent.change(input, { target: { value: 'What have you built?' } })
+    fireEvent.submit(input.closest('form')!)
+
+    const strip = screen.getByTestId('agent-activity-strip')
+    expect(strip).toHaveAttribute('data-activity-phase', 'connecting')
+    expect(strip).toHaveTextContent('Connecting…')
+
+    act(() => {
+      vi.advanceTimersByTime(3_000)
+    })
+
+    expect(strip).toHaveAttribute('data-activity-phase', 'waking')
+    expect(strip).toHaveTextContent('Waking inference server…')
+    expect(strip).toHaveTextContent('(3s)')
+  })
+
+  it('starts in waking phase immediately on submit when /api/chat/wake reported warming', async () => {
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ status: 'warming' }, { status: 200 }))
+    sendMessageMock.mockImplementationOnce(() => new Promise<void>(() => undefined))
+    mockChatReturn({ messages: [] })
+
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    fireEvent.focus(input)
+    await waitFor(() => {
+      expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warming')
+    })
+
+    fireEvent.change(input, { target: { value: 'Tell me about your stack' } })
+    fireEvent.submit(input.closest('form')!)
+
+    const strip = screen.getByTestId('agent-activity-strip')
+    expect(strip).toHaveAttribute('data-activity-phase', 'waking')
+    expect(strip).toHaveTextContent('Waking inference server…')
+  })
+
+  it('advances Agent Activity Strip through step 1, step 2, and collapses to turn summary on text stream', async () => {
+    const encoder = new TextEncoder()
+    let controller!: ReadableStreamDefaultController<Uint8Array>
+    const sseStream = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        controller = ctrl
+      },
+    })
+
+    globalThis.fetch = vi.fn().mockImplementation((url: RequestInfo | URL) => {
+      if (String(url) === '/api/chat/wake') {
+        return Promise.resolve(Response.json({ status: 'warmed' }, { status: 200 }))
+      }
+      return Promise.resolve(
+        new Response(sseStream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      )
+    })
+
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined)
+    mockChatReturn({
+      status: 'streaming',
+      messages: [
+        {
+          id: 'user-1',
+          role: 'user',
+          parts: [{ type: 'text', text: 'Tell me about your projects' }],
+        },
+        {
+          id: 'assistant-live',
+          role: 'assistant',
+          parts: [{ type: 'text', text: 'Here are my projects.' }],
+        },
+      ],
+    })
+
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    const chatOptions = useChatMock.mock.calls[0]?.[0] as {
+      transport: {
+        fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+      }
+      onFinish?: (event: {
+        message: {
+          id: string
+          role: 'assistant'
+          parts: Array<{ type: 'text'; text: string }>
+        }
+        finishReason: 'stop'
+        isAbort: boolean
+        isDisconnect: boolean
+        isError: boolean
+      }) => void
+    }
+
+    // Invoke the transport's fetch wrapper to drive observeAmaSseResponse onPhase transitions.
+    const transportFetch = (
+      chatOptions.transport as unknown as {
+        fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+      }
+    ).fetch
+
+    let observedResponse!: Response
+    await act(async () => {
+      observedResponse = await transportFetch('/api/chat', { method: 'POST' })
+    })
+
+    const reader = observedResponse.body!.getReader()
+
+    // Connected -> initial checking context state
+    expect(screen.getByTestId('agent-activity-strip')).toHaveAttribute(
+      'data-activity-phase',
+      'step',
+    )
+    expect(screen.getByTestId('agent-activity-strip')).toHaveTextContent('Checking context…')
+
+    // Step 1
+    await act(async () => {
+      controller.enqueue(encoder.encode('data: {"type":"start-step"}\n\n'))
+      await reader.read()
+    })
+    expect(screen.getByTestId('agent-activity-strip')).toHaveTextContent('Checking context…')
+
+    // Step 2 -> Gathering additional context…
+    await act(async () => {
+      controller.enqueue(encoder.encode('data: {"type":"start-step"}\n\n'))
+      await reader.read()
+    })
+    expect(screen.getByTestId('agent-activity-strip')).toHaveTextContent(
+      'Gathering additional context…',
+    )
+
+    // Text starts -> strip collapses and summary renders in assistant header
+    await act(async () => {
+      controller.enqueue(encoder.encode('data: {"type":"text-start","id":"t1"}\n\n'))
+      await reader.read()
+    })
+    expect(screen.queryByTestId('agent-activity-strip')).not.toBeInTheDocument()
+    expect(screen.getByText(/Checked context \(2 steps\)/)).toBeInTheDocument()
+
+    // Close stream and verify sanitized wire telemetry
+    await act(async () => {
+      controller.enqueue(
+        encoder.encode('data: {"type":"finish","finishReason":"stop"}\n\ndata: [DONE]\n\n'),
+      )
+      await reader.read()
+      controller.close()
+      await reader.read()
+    })
+
+    const wireFinishLog = infoSpy.mock.calls
+      .map(([entry]) => JSON.parse(String(entry)) as Record<string, unknown>)
+      .find((entry) => entry.event === 'ama_client_sse_wire_finish')
+    expect(wireFinishLog).toEqual(
+      expect.objectContaining({
+        event: 'ama_client_sse_wire_finish',
+        streamBoundary: 'public',
+        outcome: 'upstream_closed',
+      }),
+    )
+
+    infoSpy.mockRestore()
   })
 })

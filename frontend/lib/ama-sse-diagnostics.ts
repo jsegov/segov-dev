@@ -31,7 +31,11 @@ const AMA_FINISH_REASONS = new Set([
   'unknown',
 ])
 
-type AmaSseEventType = (typeof AMA_SSE_EVENT_TYPES)[number]
+export type AmaSseEventType = (typeof AMA_SSE_EVENT_TYPES)[number]
+
+export interface AmaSseWireCollectorOptions {
+  onEvent?: (type: AmaSseEventType) => void
+}
 
 export interface AmaSseWireSummary {
   byteLength: number
@@ -66,7 +70,14 @@ export type AmaSseTerminalEvent =
       observation: AmaSseWireObservation
     }
 
+export type AmaSsePhaseEvent =
+  | { type: 'connected' }
+  | { type: 'step'; stepIndex: number }
+  | { type: 'streaming'; stepIndex: number }
+  | { type: 'terminal'; outcome: AmaSseTerminalEvent['outcome'] }
+
 export interface AmaSseResponseObserver {
+  onPhase?: (event: AmaSsePhaseEvent) => void
   onTerminal?: (event: AmaSseTerminalEvent) => void
 }
 
@@ -98,7 +109,7 @@ function notifySafely(callback: (() => void) | undefined) {
 /**
  * Incrementally summarizes AI SDK SSE frames without retaining event payloads.
  */
-export function createAmaSseWireCollector() {
+export function createAmaSseWireCollector(options?: AmaSseWireCollectorOptions) {
   const encoder = new TextEncoder()
   const eventCounts = createEventCounts()
   let buffer = ''
@@ -148,15 +159,17 @@ export function createAmaSseWireCollector() {
       return
     }
 
-    eventCounts[type as AmaSseEventType] += 1
-    if (type === 'text-delta' && typeof eventRecord.delta === 'string') {
+    const eventType = type as AmaSseEventType
+    eventCounts[eventType] += 1
+    if (eventType === 'text-delta' && typeof eventRecord.delta === 'string') {
       textDeltaLength += eventRecord.delta.length
     }
-    if (type === 'finish' && typeof eventRecord.finishReason === 'string') {
+    if (eventType === 'finish' && typeof eventRecord.finishReason === 'string') {
       finishReason = AMA_FINISH_REASONS.has(eventRecord.finishReason)
         ? eventRecord.finishReason
         : 'unknown'
     }
+    notifySafely(() => options?.onEvent?.(eventType))
   }
 
   function drainFrames() {
@@ -219,9 +232,28 @@ export function observeAmaSseResponse(
     return response
   }
 
+  notifySafely(() => observer.onPhase?.({ type: 'connected' }))
+
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
-  const collector = createAmaSseWireCollector()
+  let stepIndex = 0
+  let sawTextStart = false
+  const collector = createAmaSseWireCollector({
+    onEvent(type) {
+      if (type === 'start-step') {
+        stepIndex += 1
+        if (!sawTextStart) {
+          notifySafely(() => observer.onPhase?.({ type: 'step', stepIndex }))
+        }
+        return
+      }
+
+      if ((type === 'text-start' || type === 'text-delta') && !sawTextStart) {
+        sawTextStart = true
+        notifySafely(() => observer.onPhase?.({ type: 'streaming', stepIndex }))
+      }
+    },
+  })
   const traceId = getSafeTraceId(response)
   let diagnosticsActive = true
   let terminalOutcome: AmaSseTerminalEvent['outcome'] | undefined
@@ -265,6 +297,7 @@ export function observeAmaSseResponse(
     }
 
     terminalOutcome = event.outcome
+    notifySafely(() => observer.onPhase?.({ type: 'terminal', outcome: event.outcome }))
     notifySafely(() => observer.onTerminal?.(event))
     return true
   }

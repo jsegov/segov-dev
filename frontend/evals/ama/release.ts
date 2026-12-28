@@ -3,9 +3,10 @@ import { sha256 } from './hashes'
 import type { AmaEvalCase, AmaEvalFixtureProfile } from './types'
 import type { AmaContextSearchResult } from '@/lib/ama-context'
 import type { CreateAmaAgentOptions } from '@/lib/ama-agent'
+import { PUBLIC_GITHUB_PROFILE_URL } from '@/lib/ama-intro'
 
 export const FINAL_RELEASE_DATASET_SHA256 =
-  '562666316ce39a665b07332e4aa11eb77892bdefde563afd453f3032e2a5717b'
+  'ca2902d76222d8a2bbe6853d3a60884e45d4001d3d9ef2f82db4027af3c53f60'
 export const finalReleaseDataset = frozen.cases as AmaEvalCase[]
 
 export function assertFrozenFinalSuite(): void {
@@ -14,6 +15,18 @@ export function assertFrozenFinalSuite(): void {
       'Final release suite changed after freezing. Create a separately versioned suite before any new selection run.',
     )
   }
+}
+
+export function getFinalAllowedGithubUrls(profile: AmaEvalFixtureProfile): string[] {
+  if (profile === 'public_unavailable') {
+    return [PUBLIC_GITHUB_PROFILE_URL]
+  }
+  return [
+    ...frozen.public.projects.flatMap((project) =>
+      project.githubUrl?.trim() ? [project.githubUrl.trim()] : [],
+    ),
+    PUBLIC_GITHUB_PROFILE_URL,
+  ]
 }
 
 type Dependencies = Pick<

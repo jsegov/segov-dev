@@ -5,12 +5,12 @@ const SITE_URL = 'https://www.segov.dev'
 
 export const revalidate = 3600
 
-const STATIC_ROUTES = ['', '/career', '/projects', '/ama', '/blog'] as const
+const STATIC_ROUTES = ['', '/blog'] as const
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const staticEntries: MetadataRoute.Sitemap = STATIC_ROUTES.map((route) => ({
     url: `${SITE_URL}${route}`,
-    changeFrequency: route === '' || route === '/blog' ? 'weekly' : 'monthly',
+    changeFrequency: 'weekly',
     priority: route === '' ? 1 : 0.8,
   }))
 

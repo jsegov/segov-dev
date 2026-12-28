@@ -628,3 +628,12 @@ describe.each(cases)('$label context search', ({ fn, prefix }) => {
     }
   })
 })
+
+describe('AMA_CONTEXT_UNAVAILABLE_MESSAGE', () => {
+  it('does not direct users to retired Career or Projects pages', () => {
+    expect(AMA_CONTEXT_UNAVAILABLE_MESSAGE).not.toMatch(
+      /\b(?:career|projects)\s+(?:and\s+(?:career|projects)\s+)?pages?\b|\/(?:ama|career|projects)\b/i,
+    )
+    expect(AMA_CONTEXT_UNAVAILABLE_MESSAGE).toContain('public background and projects here')
+  })
+})

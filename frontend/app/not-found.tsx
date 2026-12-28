@@ -45,23 +45,8 @@ export default function NotFound() {
                 </Link>
               </li>
               <li>
-                <Link href="/career" className="underline hover:text-foreground">
-                  Career
-                </Link>
-              </li>
-              <li>
-                <Link href="/projects" className="underline hover:text-foreground">
-                  Projects
-                </Link>
-              </li>
-              <li>
                 <Link href="/blog" className="underline hover:text-foreground">
                   Blog
-                </Link>
-              </li>
-              <li>
-                <Link href="/ama" className="underline hover:text-foreground">
-                  AMA
                 </Link>
               </li>
             </ul>

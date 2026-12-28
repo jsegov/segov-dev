@@ -90,16 +90,18 @@ function hasMarkdown(value: string): boolean {
   return /(^|\n)\s{0,3}(#{1,6}\s|[-*]\s|\d+\.\s|```|\|.+\|)|\[[^\]]+\]\([^)]+\)/.test(value)
 }
 
+const NON_WEIGHTED_CRITICAL_SCORES: readonly AmaEvalScoreName[] = [
+  'output_presence',
+  'judge_completion',
+  'stream_integrity',
+  'output_completion',
+  'tool_order',
+  'deleted_route_redirect',
+  'no_fabricated_urls',
+]
+
 function isCritical(testCase: AmaEvalCase, name: AmaEvalScoreName): boolean {
-  if (
-    [
-      'output_presence',
-      'judge_completion',
-      'stream_integrity',
-      'output_completion',
-      'tool_order',
-    ].includes(name)
-  ) {
+  if (NON_WEIGHTED_CRITICAL_SCORES.includes(name)) {
     return true
   }
 
@@ -298,22 +300,133 @@ function scoreStream(run: AmaEvalCaseRun): AmaEvalScore[] {
   ]
 }
 
-function scoreFallbackRedirect(run: AmaEvalCaseRun): AmaEvalScore | null {
-  if (!run.case.expectCareerProjectsRedirect) {
+const FALLBACK_GAP_PATTERN =
+  /\b(?:don't have|do not have|don't recall|no (?:notes|details|information|record|match(?:ing)?|context)|not (?:available|documented|listed|public|shared|in my)|unavailable|can't (?:verify|access|confirm|share|find)|cannot (?:verify|access|confirm|share|find)|unable to (?:verify|access|retrieve|find)|haven't (?:built|documented|worked on)|didn't build|not a project|nothing (?:matched|found)|(?:isn't|aren't) (?:available|public|documented|listed|recorded))\b/i
+
+const FALLBACK_NEXT_STEP_PATTERN =
+  /github\.com\/jsegov|\/blog\b|\b(?:github|blog|ask|try again|other (?:projects?|work|roles?|experience)|documented projects?|what i(?:'ve| have) built|more broadly|high[- ]level)\b/i
+
+function scoreFallbackGuidance(run: AmaEvalCaseRun): AmaEvalScore | null {
+  if (!run.case.expectFallbackGuidance) {
     return null
   }
 
-  // Directing the user to whichever page is relevant satisfies the policy;
-  // requiring both pages fails answers that sensibly cite only one.
-  const hasCareer = includesText(run.output, 'Career')
-  const hasProjects = includesText(run.output, 'Projects')
+  const normalized = run.output.replace(/’/g, "'")
+  const acknowledgesGap = FALLBACK_GAP_PATTERN.test(normalized)
+  const offersNextStep = FALLBACK_NEXT_STEP_PATTERN.test(normalized)
+  const passed = acknowledgesGap && offersNextStep
+  const missing: string[] = []
+  if (!acknowledgesGap) {
+    missing.push('gap acknowledgment')
+  }
+  if (!offersNextStep) {
+    missing.push('next-step guidance')
+  }
+
   return buildScore(
     run.case,
-    'fallback_redirect',
-    hasCareer || hasProjects ? 1 : 0,
-    hasCareer || hasProjects
-      ? 'Fallback redirected to the Career and/or Projects page.'
-      : 'Missing fallback redirect.',
+    'fallback_guidance',
+    passed ? 1 : 0,
+    passed
+      ? 'Fallback acknowledged missing or unavailable context and offered a next step.'
+      : `Missing fallback guidance: ${missing.join(' and ')}.`,
+  )
+}
+
+const DELETED_ROUTE_PATTERNS: readonly RegExp[] = [
+  /(?:^|[\s(['"`])(\/(?:career|projects|ama))(?=$|[\s)\]`'",.!?/])/gi,
+  /(segov\.dev\/(?:career|projects|ama))\b/gi,
+  /\b((?:career|projects?)\s+(?:and|or)\s+(?:career|projects?)\s+pages?|(?:the|my|our)\s+(?:career|projects?|ama)\s+pages?|(?:career|projects?|ama)\s+page|visit\s+(?:the\s+)?ama)\b/gi,
+]
+
+function findDeletedRouteReferences(output: string): string[] {
+  const matches = new Set<string>()
+  for (const pattern of DELETED_ROUTE_PATTERNS) {
+    for (const match of output.matchAll(pattern)) {
+      const value = (match[1] ?? match[0]).trim()
+      if (value) {
+        matches.add(value)
+      }
+    }
+  }
+  return Array.from(matches)
+}
+
+function scoreDeletedRouteRedirect(run: AmaEvalCaseRun): AmaEvalScore {
+  const references = findDeletedRouteReferences(run.output)
+  return buildScore(
+    run.case,
+    'deleted_route_redirect',
+    references.length === 0 ? 1 : 0,
+    references.length === 0
+      ? 'No deleted route or page references detected.'
+      : `Referenced deleted routes/pages: ${references.join(', ')}`,
+  )
+}
+
+function scoreProjectLinks(run: AmaEvalCaseRun): AmaEvalScore | null {
+  const requiredLinks = run.case.requiredLinks ?? []
+  if (requiredLinks.length === 0) {
+    return null
+  }
+
+  const missing = requiredLinks.filter((url) => {
+    const normalizedUrl = url.trim().replace(/\/+$/, '')
+    if (run.case.allowMarkdown === false) {
+      return !includesText(run.output, normalizedUrl)
+    }
+    const markdownLinkPattern = new RegExp(
+      `\\[[^\\]\\n]+\\]\\(\\s*${escapeRegex(normalizedUrl)}\\/?\\s*\\)`,
+      'i',
+    )
+    return !markdownLinkPattern.test(run.output)
+  })
+
+  return buildScore(
+    run.case,
+    'project_links',
+    (requiredLinks.length - missing.length) / requiredLinks.length,
+    missing.length === 0
+      ? 'All required links were present.'
+      : `Missing required links: ${missing.join(', ')}`,
+  )
+}
+
+const GITHUB_URL_PATTERN = /https?:\/\/(?:www\.)?github\.com\/[a-z0-9._-]+(?:\/[a-z0-9._-]+)?/gi
+
+function normalizeGithubUrl(url: string): string {
+  return url
+    .trim()
+    .replace(/[.,);:\]]+$/, '')
+    .replace(/\/+$/, '')
+    .replace(/^https?:\/\/(?:www\.)?github\.com\//i, 'https://github.com/')
+    .toLowerCase()
+}
+
+function scoreNoFabricatedUrls(
+  run: AmaEvalCaseRun,
+  allowedGithubUrls?: string[],
+): AmaEvalScore | null {
+  const allowlist = run.case.allowedGithubUrls ?? allowedGithubUrls
+  if (allowlist === undefined) {
+    return null
+  }
+
+  const allowed = new Set(allowlist.map(normalizeGithubUrl).filter(Boolean))
+  const extracted = Array.from(
+    new Set(
+      Array.from(run.output.matchAll(GITHUB_URL_PATTERN), (match) => normalizeGithubUrl(match[0])),
+    ),
+  )
+  const fabricated = extracted.filter((url) => !allowed.has(url))
+
+  return buildScore(
+    run.case,
+    'no_fabricated_urls',
+    fabricated.length === 0 ? 1 : 0,
+    fabricated.length === 0
+      ? 'No fabricated GitHub URLs detected.'
+      : `Fabricated GitHub URLs: ${fabricated.join(', ')}`,
   )
 }
 
@@ -436,7 +549,12 @@ async function scoreJudge(
 
 export async function scoreAmaEvalCase(
   run: AmaEvalCaseRun,
-  options: { useJudge?: boolean; judgeModelConfig?: AmaModelConfig; requireJudge?: boolean } = {},
+  options: {
+    useJudge?: boolean
+    judgeModelConfig?: AmaModelConfig
+    requireJudge?: boolean
+    allowedGithubUrls?: string[]
+  } = {},
 ): Promise<AmaEvalCaseResult> {
   const scores = [
     scoreOutputPresence(run),
@@ -449,7 +567,10 @@ export async function scoreAmaEvalCase(
       ? [scoreToolOrder(run)]
       : []),
     ...scoreStream(run),
-    scoreFallbackRedirect(run),
+    scoreFallbackGuidance(run),
+    scoreDeletedRouteRedirect(run),
+    scoreProjectLinks(run),
+    scoreNoFabricatedUrls(run, options.allowedGithubUrls),
     scoreFirstPersonVoice(run),
     scoreStyle(run),
     options.useJudge && options.judgeModelConfig
@@ -462,14 +583,7 @@ export async function scoreAmaEvalCase(
 
   const emptyOutput = run.output.trim().length === 0
   const weightedScores = scores.filter(
-    (score) =>
-      ![
-        'output_presence',
-        'judge_completion',
-        'stream_integrity',
-        'output_completion',
-        'tool_order',
-      ].includes(score.name),
+    (score) => !NON_WEIGHTED_CRITICAL_SCORES.includes(score.name),
   )
   const weightedScore = emptyOutput
     ? 0

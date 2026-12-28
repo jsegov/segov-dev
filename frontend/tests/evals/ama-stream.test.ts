@@ -334,7 +334,7 @@ describe('allowlisted tool outcome diagnostics', () => {
         warnings: [],
       },
       {
-        content: [{ type: 'text', text: 'Please check my Career page.' }],
+        content: [{ type: 'text', text: 'My work notes are unavailable right now.' }],
         finishReason: { unified: 'stop', raw: 'stop' },
         usage,
         warnings: [],

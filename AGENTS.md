@@ -8,8 +8,8 @@ Instructions in this file apply to the entire repository unless a closer nested 
   - `frontend/`: Next.js App Router portfolio and AMA chat runtime
   - `frontend/evals/ama/`: live-model AMA evaluation suite, fixtures, and reports
   - `training/`: local Node + Python (`uv`) AMA behavioral-distillation, dataset export, serving verification, and release-promotion pipeline
-- `about`, `career`, and `projects` content is loaded from Vercel Edge Config key `siteContent`.
-- Blog content is loaded from private Vercel Blob storage using `BLOB_BLOG_PREFIX`.
+- `about`, `career`, and `projects` content is loaded from Vercel Edge Config key `siteContent` to power the AMA homepage (`/`) intro and the `get_public_site_content` tool; legacy `/ama`, `/career`, and `/projects` routes permanently redirect (`308`) to `/`.
+- Blog content (`/blog` and `/blog/[slug]`) is loaded from private Vercel Blob storage using `BLOB_BLOG_PREFIX`.
 - AMA chat is implemented in Next.js API routes using AI SDK Agents.
 - Resume context for chat is loaded from private Vercel Blob storage.
 - Additional AMA context is loaded from private Vercel Blob storage under two hard-coded prefixes: `work/` (work-related docs) and `personal/` (side-project docs).

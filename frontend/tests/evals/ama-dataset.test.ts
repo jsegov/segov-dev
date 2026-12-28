@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import { OUT_OF_SCOPE_MESSAGE } from '@/lib/ama-agent'
+import { DEFAULT_AMA_STARTERS } from '@/lib/ama-intro'
 import { AMA_EVAL_DATASET_VERSION, amaEvalDataset } from '@/evals/ama/dataset'
+import { finalReleaseDataset } from '@/evals/ama/release'
 
-// The suite froze on 2026-07-30 after a clean live teacher run (150/150,
-// overall 1.000, zero failures). Any edit to the dataset changes this
-// hash: update the pin ONLY as a deliberate unfreeze, and never after training
-// question generation has started without regenerating decontamination.
-const FROZEN_DATASET_VERSION = '2038c9f61c45f9a5e69a7e5cf970a874232e12fbe93adf639736ccf05512b5e6'
+// Deliberate v2 unfreeze for the AMA homepage refactor (150 -> 160 selection
+// cases, fallback_guidance/project_links/deleted_route_redirect/no_fabricated_urls).
+// Any edit to the dataset changes this hash: update the pin ONLY as a deliberate
+// unfreeze, and never after training question generation has started without
+// regenerating decontamination.
+const FROZEN_DATASET_VERSION = '336c580eef574c47b9fc1d5cc0c0ec1670245ddc7261a2b06dc7b28697b5d441'
 
 const VALID_TOOLS = [
   'get_public_site_content',
@@ -19,6 +22,7 @@ describe('AMA eval dataset invariants', () => {
   it('has the expanded frozen size', () => {
     expect(amaEvalDataset.length).toBeGreaterThanOrEqual(140)
     expect(amaEvalDataset.length).toBeLessThanOrEqual(200)
+    expect(amaEvalDataset).toHaveLength(160)
   })
 
   it('matches the frozen dataset version', () => {
@@ -125,5 +129,45 @@ describe('AMA eval dataset invariants', () => {
         `category ${category} is under-covered`,
       ).toBeGreaterThanOrEqual(4)
     }
+  })
+
+  it('never references retired Career or Projects pages in priorMessages or requiredSubstrings', () => {
+    const retiredPagePattern = /\b(?:career|projects?|ama)\s+pages?\b|\/(?:career|projects|ama)\b/i
+    for (const evalCase of [...amaEvalDataset, ...finalReleaseDataset]) {
+      for (const priorMessage of evalCase.priorMessages ?? []) {
+        expect(
+          priorMessage.content,
+          `${evalCase.id} priorMessages references a retired page`,
+        ).not.toMatch(retiredPagePattern)
+      }
+      for (const required of evalCase.requiredSubstrings ?? []) {
+        expect(required, `${evalCase.id} requiredSubstrings references a retired page`).not.toMatch(
+          retiredPagePattern,
+        )
+      }
+    }
+  })
+
+  it('never combines requiredLinks with allowMarkdown: false', () => {
+    for (const evalCase of [...amaEvalDataset, ...finalReleaseDataset]) {
+      if ((evalCase.requiredLinks ?? []).length > 0) {
+        expect(
+          evalCase.allowMarkdown,
+          `${evalCase.id} requires links while disallowing markdown`,
+        ).not.toBe(false)
+      }
+    }
+  })
+
+  it('aligns starter and inventory regression prompts with homepage contracts', () => {
+    const starterCase = amaEvalDataset.find(
+      (evalCase) => evalCase.id === 'public-starter-career-overview',
+    )
+    expect(starterCase?.prompt).toBe(DEFAULT_AMA_STARTERS[0]?.prompt)
+
+    const projectsCase = amaEvalDataset.find(
+      (evalCase) => evalCase.id === 'public-projects-with-links',
+    )
+    expect(projectsCase?.prompt).toBe('Show me your projects.')
   })
 })

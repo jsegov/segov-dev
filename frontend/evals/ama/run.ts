@@ -22,6 +22,7 @@ import {
   getPublicSiteUnavailableFixture,
   getResumeFixture,
   getResumeUnavailableFixture,
+  getSelectionAllowedGithubUrls,
   searchPersonalContextFixture,
   searchPersonalContextUnavailableFixture,
   searchWorkContextFixture,
@@ -47,6 +48,7 @@ import { generatePublicEvalCase } from './stream'
 import {
   assertFrozenFinalSuite,
   finalReleaseDataset,
+  getFinalAllowedGithubUrls,
   getFinalFixtureDependencies,
   FINAL_RELEASE_DATASET_SHA256,
 } from './release'
@@ -468,12 +470,13 @@ export async function runAmaEvalSuite(options: RunAmaEvalOptions = {}): Promise<
     metadata,
   } = await prepareAmaEvalSuite(options)
   const results = await mapWithConcurrency(dataset, concurrency, async (evalCase) => {
+    const fixtureProfile = evalCase.fixtureProfile ?? 'default'
     let generation: Awaited<ReturnType<typeof generatePublicEvalCase>>
     try {
       generation = await generatePublicEvalCase(evalCase, {
         ...(partition === 'selection'
-          ? getFixtureProfileDependencies(evalCase.fixtureProfile ?? 'default')
-          : getFinalFixtureDependencies(evalCase.fixtureProfile ?? 'default')),
+          ? getFixtureProfileDependencies(fixtureProfile)
+          : getFinalFixtureDependencies(fixtureProfile)),
         modelConfig,
         callSettings,
       })
@@ -494,7 +497,16 @@ export async function runAmaEvalSuite(options: RunAmaEvalOptions = {}): Promise<
     }
     return scoreAmaEvalCase(
       { case: evalCase, ...generation, model: modelConfig.model },
-      { useJudge, judgeModelConfig, requireJudge: judgeRequired },
+      {
+        useJudge,
+        judgeModelConfig,
+        requireJudge: judgeRequired,
+        allowedGithubUrls:
+          evalCase.allowedGithubUrls ??
+          (partition === 'selection'
+            ? getSelectionAllowedGithubUrls(fixtureProfile)
+            : getFinalAllowedGithubUrls(fixtureProfile)),
+      },
     )
   })
   const summary = buildAmaEvalSummary({ modelConfig, results, thresholds: AMA_EVAL_THRESHOLDS })

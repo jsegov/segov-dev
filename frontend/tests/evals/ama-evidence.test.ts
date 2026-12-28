@@ -17,6 +17,7 @@ import {
   assertFrozenFinalSuite,
   finalReleaseDataset,
   FINAL_RELEASE_DATASET_SHA256,
+  getFinalAllowedGithubUrls,
   getFinalFixtureDependencies,
 } from '@/evals/ama/release'
 import { SELECTION_DATASET_SHA256 } from '@/evals/ama/run'
@@ -170,9 +171,9 @@ describe('budget selection evidence', () => {
 })
 
 describe('release suite and promotion evidence', () => {
-  it('pins a separate 32-case final suite covering all eight categories', async () => {
+  it('pins a separate 36-case final suite covering all eight categories', async () => {
     expect(assertFrozenFinalSuite).not.toThrow()
-    expect(finalReleaseDataset).toHaveLength(32)
+    expect(finalReleaseDataset).toHaveLength(36)
     expect(new Set(finalReleaseDataset.map((item) => item.category)).size).toBe(8)
     for (const item of finalReleaseDataset) {
       expect(
@@ -183,6 +184,11 @@ describe('release suite and promotion evidence', () => {
     }
     const fixture = await getFinalFixtureDependencies('default').getPublicSiteContent!()
     expect(fixture.projects.every((project) => typeof project.githubUrl === 'string')).toBe(true)
+    expect(getFinalAllowedGithubUrls('default')).toEqual([
+      'https://github.com/example/tide-journal',
+      'https://github.com/jsegov',
+    ])
+    expect(getFinalAllowedGithubUrls('public_unavailable')).toEqual(['https://github.com/jsegov'])
   })
 
   it('binds all results and counts into canonical evidence and records observed settings', () => {
@@ -203,11 +209,11 @@ describe('release suite and promotion evidence', () => {
     expect(sha256(payload)).toBe(report_sha256)
     expect(evidence.call_settings).toEqual({ maxOutputTokens: 512 })
     expect(evidence.counts).toMatchObject({
-      expected: 150,
-      completed: 150,
+      expected: 160,
+      completed: 160,
       judge_errors: 1,
       judge_skipped: 1,
-      response_model_observed: 148,
+      response_model_observed: 158,
     })
     expect(evidence.results[0]).toMatchObject({
       category: amaEvalDataset[0]!.category,
@@ -304,7 +310,7 @@ describe('release suite and promotion evidence', () => {
     const result = buildTrainingEvalManifests()
     expect(result).not.toBeInstanceOf(Promise)
     const { manifest, policy } = result
-    expect(manifest.family_ids).toHaveLength(182)
+    expect(manifest.family_ids).toHaveLength(196)
     expect(manifest.question_sha256).toContain(
       sha256(amaEvalDataset[0]!.prompt.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()),
     )
