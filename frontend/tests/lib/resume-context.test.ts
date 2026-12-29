@@ -1,25 +1,30 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { get as getBlob } from '@vercel/blob'
+import type { get as getBlob } from '@vercel/blob'
 import { BLOB_REQUEST_TIMEOUT_MS } from '@/lib/blob-utils'
-import {
-  clearResumeContextCache,
-  getResumeContextFromBlob,
-  MAX_RESUME_BLOB_BYTES,
-  RESUME_CACHE_TTL_MS,
-  RESUME_UNAVAILABLE_MESSAGE,
-} from '@/lib/resume-context'
+import type * as ResumeContextModule from '@/lib/resume-context'
 
-vi.mock('@vercel/blob', () => ({
-  get: vi.fn(),
+const { getBlobMock } = vi.hoisted(() => ({
+  getBlobMock: vi.fn<typeof getBlob>(),
 }))
 
-const getBlobMock = vi.mocked(getBlob)
+vi.mock('@vercel/blob', () => ({
+  get: getBlobMock,
+}))
+
+const MAX_RESUME_BLOB_BYTES = 512 * 1024
+const RESUME_CACHE_TTL_MS = 60_000
 
 describe('getResumeContextFromBlob', () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
-    clearResumeContextCache()
+  let getResumeContextFromBlob: typeof ResumeContextModule.getResumeContextFromBlob
+  let RESUME_UNAVAILABLE_MESSAGE: string
+
+  beforeEach(async () => {
+    vi.resetModules()
+    getBlobMock.mockReset()
     delete process.env.BLOB_RESUME_PATH
+    ;({ getResumeContextFromBlob, RESUME_UNAVAILABLE_MESSAGE } = await import(
+      '@/lib/resume-context'
+    ))
   })
 
   afterEach(() => {
@@ -80,6 +85,22 @@ describe('getResumeContextFromBlob', () => {
     })
   })
 
+  it('returns empty_blob when the resume blob contains only whitespace', async () => {
+    process.env.BLOB_RESUME_PATH = 'resume/empty.md'
+    getBlobMock.mockResolvedValueOnce({
+      statusCode: 200,
+      stream: new Response('   \n\t  ').body,
+    } as Awaited<ReturnType<typeof getBlob>>)
+
+    const result = await getResumeContextFromBlob()
+
+    expect(result).toEqual({
+      available: false,
+      source: 'empty_blob',
+      content: RESUME_UNAVAILABLE_MESSAGE,
+    })
+  })
+
   it('returns parsed blob content when available and passes useCache: false and abortSignal', async () => {
     const timeoutSpy = vi.spyOn(AbortSignal, 'timeout')
     process.env.BLOB_RESUME_PATH = 'resume/latest.md'
@@ -103,7 +124,7 @@ describe('getResumeContextFromBlob', () => {
     })
   })
 
-  it('caches successful resume lookups for the TTL and refreshes once expired', async () => {
+  it('caches successful resume lookups for 60s and refreshes once expired', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))
     process.env.BLOB_RESUME_PATH = 'resume/latest.md'
@@ -118,21 +139,21 @@ describe('getResumeContextFromBlob', () => {
       } as Awaited<ReturnType<typeof getBlob>>)
 
     const first = await getResumeContextFromBlob()
+    vi.advanceTimersByTime(RESUME_CACHE_TTL_MS - 1)
     const second = await getResumeContextFromBlob()
 
     expect(first.content).toBe('Initial resume')
     expect(second.content).toBe('Initial resume')
     expect(getBlobMock).toHaveBeenCalledTimes(1)
 
-    vi.advanceTimersByTime(RESUME_CACHE_TTL_MS + 1)
+    vi.advanceTimersByTime(2)
 
     const third = await getResumeContextFromBlob()
     expect(third.content).toBe('Refreshed resume')
     expect(getBlobMock).toHaveBeenCalledTimes(2)
   })
 
-  it('coalesces concurrent in-flight resume fetches and retries cleanly after a failure', async () => {
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  it('coalesces concurrent in-flight resume fetches', async () => {
     process.env.BLOB_RESUME_PATH = 'resume/latest.md'
 
     let resolveFetch: ((value: Awaited<ReturnType<typeof getBlob>>) => void) | undefined
@@ -160,8 +181,11 @@ describe('getResumeContextFromBlob', () => {
       content: 'Coalesced resume',
     })
     expect(second).toEqual(first)
+  })
 
-    clearResumeContextCache()
+  it('cleans up in-flight state and retries cleanly after a coalesced timeout failure', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    process.env.BLOB_RESUME_PATH = 'resume/latest.md'
 
     let rejectFetch: ((reason: unknown) => void) | undefined
     getBlobMock
@@ -178,7 +202,7 @@ describe('getResumeContextFromBlob', () => {
 
     const failedOne = getResumeContextFromBlob()
     const failedTwo = getResumeContextFromBlob()
-    expect(getBlobMock).toHaveBeenCalledTimes(2)
+    expect(getBlobMock).toHaveBeenCalledTimes(1)
 
     rejectFetch?.(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
 
@@ -194,7 +218,7 @@ describe('getResumeContextFromBlob', () => {
     )
 
     const recovered = await getResumeContextFromBlob()
-    expect(getBlobMock).toHaveBeenCalledTimes(3)
+    expect(getBlobMock).toHaveBeenCalledTimes(2)
     expect(recovered).toEqual({
       available: true,
       source: 'blob',
@@ -202,7 +226,35 @@ describe('getResumeContextFromBlob', () => {
     })
   })
 
-  it('rejects oversized resume blobs with a sanitized warning', async () => {
+  it('cancels and rejects resume blobs whose header size exceeds 512 KiB', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const cancelMock = vi.fn().mockResolvedValue(undefined)
+    process.env.BLOB_RESUME_PATH = 'resume/huge-header.md'
+    getBlobMock.mockResolvedValueOnce({
+      statusCode: 200,
+      blob: { size: MAX_RESUME_BLOB_BYTES + 1 },
+      stream: { cancel: cancelMock },
+    } as unknown as Awaited<ReturnType<typeof getBlob>>)
+
+    const result = await getResumeContextFromBlob()
+
+    expect(result).toEqual({
+      available: false,
+      source: 'blob_fetch_failed',
+      content: RESUME_UNAVAILABLE_MESSAGE,
+    })
+    expect(cancelMock).toHaveBeenCalledTimes(1)
+    expect(warnSpy).toHaveBeenCalledWith(
+      JSON.stringify({
+        event: 'ama_resume_blob_too_large',
+        sizeBytes: MAX_RESUME_BLOB_BYTES + 1,
+        maxBytes: MAX_RESUME_BLOB_BYTES,
+      }),
+    )
+    expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('resume/huge-header.md')
+  })
+
+  it('rejects streamed resume blobs exceeding 512 KiB with a sanitized warning', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     process.env.BLOB_RESUME_PATH = 'resume/huge.md'
     getBlobMock.mockResolvedValueOnce({
@@ -218,7 +270,11 @@ describe('getResumeContextFromBlob', () => {
       content: RESUME_UNAVAILABLE_MESSAGE,
     })
     expect(warnSpy).toHaveBeenCalledWith(
-      expect.stringContaining('"event":"ama_resume_blob_too_large"'),
+      JSON.stringify({
+        event: 'ama_resume_blob_too_large',
+        sizeBytes: MAX_RESUME_BLOB_BYTES + 16,
+        maxBytes: MAX_RESUME_BLOB_BYTES,
+      }),
     )
     expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('resume/huge.md')
   })

@@ -16,7 +16,7 @@ import {
 } from '@/lib/ama-model-config'
 import { getAmaStreamErrorDetails } from '@/lib/ama-stream-diagnostics'
 import { assertExplicitCiModelConfig } from './ci-config'
-import { amaEvalDataset } from './dataset'
+import { amaEvalDataset, SELECTION_DATASET_SHA256 } from './dataset'
 import {
   getPublicSiteFixture,
   getPublicSiteUnavailableFixture,
@@ -57,21 +57,13 @@ import { readEvidenceBindings, buildBehavioralEvidence, buildEvalMetrics } from 
 import frozen from './final-release.json'
 import { verifyCheckpointDecision } from './checkpoint-decision'
 import type {
-  AmaEvalCase,
   AmaEvalFixtureProfile,
   AmaEvalProfile,
   AmaEvalSummary,
   RunAmaEvalOptions,
 } from './types'
 
-export { DEFAULT_AMA_EVAL_MAX_OUTPUT_TOKENS, parsePositiveIntegerEnv } from './profiles'
-export {
-  extractGenerationDiagnostics,
-  extractToolCalls,
-  type GenerateResultWithToolCalls,
-} from './stream'
 export const RESULTS_DIR = new URL('./results/', import.meta.url)
-export const SELECTION_DATASET_SHA256 = sha256(amaEvalDataset)
 
 export async function mapWithConcurrency<T, R>(
   items: T[],
@@ -158,23 +150,10 @@ const FIXTURE_PROFILES: Record<AmaEvalFixtureProfile, FixtureProfileDependencies
   },
 }
 
-export function getFixtureProfileDependencies(
+function getFixtureProfileDependencies(
   fixtureProfile: AmaEvalFixtureProfile,
 ): FixtureProfileDependencies {
   return FIXTURE_PROFILES[fixtureProfile]
-}
-
-export function getGenerateInput(
-  evalCase: AmaEvalCase,
-): { prompt: string } | { messages: Array<{ role: 'user' | 'assistant'; content: string }> } {
-  const priorMessages = evalCase.priorMessages ?? []
-  if (priorMessages.length === 0) {
-    return { prompt: evalCase.prompt }
-  }
-
-  return {
-    messages: [...priorMessages, { role: 'user', content: evalCase.prompt }],
-  }
 }
 
 const EVAL_CASES_BY_ID = new Map(

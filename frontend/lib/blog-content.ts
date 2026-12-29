@@ -5,13 +5,9 @@ import { readStreamWithinLimit } from '@/lib/blob-utils'
 
 const DEFAULT_COVER_IMAGE = '/placeholder.svg?height=600&width=800'
 const VALID_BLOG_SLUG_PATTERN = /^[a-zA-Z0-9_-]+$/
-export const MAX_BLOG_POST_BLOB_BYTES = 2 * 1024 * 1024
+const MAX_BLOG_POST_BLOB_BYTES = 2 * 1024 * 1024
 
 let hasWarnedMissingBlogPrefix = false
-
-export function resetBlogPrefixWarningForTests(): void {
-  hasWarnedMissingBlogPrefix = false
-}
 
 export interface BlogPost {
   title: string

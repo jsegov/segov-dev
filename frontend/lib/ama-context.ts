@@ -11,10 +11,10 @@ const MAX_MATCHES = 5
 const MAX_CHUNK_LENGTH = 1600
 const MAX_EXCERPT_LENGTH = 1200
 const MAX_TOTAL_CONTENT_LENGTH = 6000
-export const MAX_AMA_CONTEXT_BLOB_BYTES = 512 * 1024
-export const AMA_CONTEXT_CACHE_TTL_MS = 60_000
-export const AMA_CONTEXT_BLOB_CACHE_TTL_MS = 30 * 60_000
-export const AMA_CONTEXT_BLOB_CACHE_MAX_ENTRIES = 64
+const MAX_AMA_CONTEXT_BLOB_BYTES = 512 * 1024
+const AMA_CONTEXT_CACHE_TTL_MS = 60_000
+const AMA_CONTEXT_BLOB_CACHE_TTL_MS = 30 * 60_000
+const AMA_CONTEXT_BLOB_CACHE_MAX_ENTRIES = 64
 
 const STOP_WORDS = new Set([
   'about',
@@ -114,13 +114,6 @@ const listCache = new Map<string, CacheEntry<ContextBlobMetadata[]>>()
 const blobCache = new Map<string, CacheEntry<ReadableContextBlob | null>>()
 const inFlightLists = new Map<string, Promise<ContextBlobMetadata[] | null>>()
 const inFlightBlobs = new Map<string, Promise<ReadableContextBlob | null>>()
-
-export function clearAmaContextCache(): void {
-  listCache.clear()
-  blobCache.clear()
-  inFlightLists.clear()
-  inFlightBlobs.clear()
-}
 
 function getCachedValue<T>(
   cache: Map<string, CacheEntry<T>>,
@@ -579,8 +572,8 @@ function buildContent(matches: AmaContextMatch[]): string {
   return content
 }
 
-export const WORK_CONTEXT_PREFIX = 'work/'
-export const PERSONAL_CONTEXT_PREFIX = 'personal/'
+const WORK_CONTEXT_PREFIX = 'work/'
+const PERSONAL_CONTEXT_PREFIX = 'personal/'
 
 export function searchWorkContextFromBlob(query: string): Promise<AmaContextSearchResult> {
   return searchContextFromBlob(WORK_CONTEXT_PREFIX, query)

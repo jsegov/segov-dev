@@ -1,9 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import {
-  getAmaCallSettings,
-  parseAmaMaxOutputTokens,
-  validateAmaMaxOutputTokens,
-} from '@/lib/ama-agent'
+import { getAmaCallSettings } from '@/lib/ama-agent'
 import { AmaModelConfigurationError } from '@/lib/ama-model-config'
 import amaDefaults from '@/lib/ama-defaults.json'
 import { getEvalCallSettings, getEvalProfile } from '@/evals/ama/profiles'
@@ -21,7 +17,8 @@ describe('production-faithful eval profiles', () => {
       maxOutputTokens: amaDefaults.maxOutputTokens,
     })
     vi.stubEnv('AMA_MAX_OUTPUT_TOKENS', '1024')
-    expect(getEvalCallSettings(config, 'production')).toEqual(getAmaCallSettings(config))
+    expect(getAmaCallSettings(config)).toEqual({ maxOutputTokens: 1024 })
+    expect(getEvalCallSettings(config, 'production')).toEqual({ maxOutputTokens: 1024 })
     expect(getEvalCallSettings(config, 'tuning', 1536)).toEqual({ maxOutputTokens: 1536 })
     expect(getEvalCallSettings(config, 'benchmark')).toEqual({
       maxOutputTokens: 2400,
@@ -34,7 +31,9 @@ describe('production-faithful eval profiles', () => {
   it.each(['0', '-1', '1.1', '1e3', 'Infinity', '9007199254740993'])(
     'rejects invalid runtime cap %s',
     (value) => {
-      expect(() => parseAmaMaxOutputTokens(value)).toThrow('positive integer')
+      vi.stubEnv('AMA_MAX_OUTPUT_TOKENS', value)
+      expect(() => getAmaCallSettings({ model: 'openai/test' })).toThrow(AmaModelConfigurationError)
+      expect(() => getAmaCallSettings({ model: 'openai/test' })).toThrow('positive integer')
     },
   )
 
@@ -49,10 +48,29 @@ describe('production-faithful eval profiles', () => {
 
   it.each([0, -1, 0.5, '512', null, undefined])(
     'classifies malformed defaults as configuration errors: %s',
-    (value) => {
-      expect(() => validateAmaMaxOutputTokens(value, 'ama-defaults.json maxOutputTokens')).toThrow(
-        AmaModelConfigurationError,
-      )
+    async (value) => {
+      vi.resetModules()
+      vi.doMock('@/lib/ama-defaults.json', () => ({
+        default: { maxOutputTokens: value },
+      }))
+      try {
+        const { AmaModelConfigurationError: ReloadedConfigError } = await import(
+          '@/lib/ama-model-config'
+        )
+        let caught: unknown
+        try {
+          await import('@/lib/ama-agent')
+        } catch (error) {
+          caught = error
+        }
+        expect(caught).toBeInstanceOf(ReloadedConfigError)
+        expect((caught as Error).message).toBe(
+          'ama-defaults.json maxOutputTokens must be a positive integer.',
+        )
+      } finally {
+        vi.doUnmock('@/lib/ama-defaults.json')
+        vi.resetModules()
+      }
     },
   )
 

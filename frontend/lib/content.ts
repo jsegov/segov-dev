@@ -1,15 +1,7 @@
 import { get } from '@vercel/edge-config'
 import { unstable_cache } from 'next/cache'
 import { z } from 'zod'
-import {
-  buildAmaIntroData,
-  DEFAULT_AMA_STARTERS,
-  FALLBACK_AMA_INTRO,
-  PUBLIC_GITHUB_PROFILE_URL,
-  sanitizeAboutDescription,
-  type AmaIntroData,
-  type AmaIntroStarter,
-} from '@/lib/ama-intro'
+import { buildAmaIntroData, FALLBACK_AMA_INTRO, type AmaIntroData } from '@/lib/ama-intro'
 
 const AboutMeEntrySchema = z.object({
   description: z.string(),
@@ -39,13 +31,11 @@ const SiteContentSchema = z.object({
 })
 
 const SITE_CONTENT_KEY = 'siteContent'
-export const SITE_CONTENT_REVALIDATE_SECONDS = 300
-export const SITE_CONTENT_CACHE_TAG = 'site-content'
+const SITE_CONTENT_REVALIDATE_SECONDS = 300
+const SITE_CONTENT_CACHE_TAG = 'site-content'
 
 // Types for content
-export type AboutMeEntry = z.infer<typeof AboutMeEntrySchema>
 export type CareerEntry = z.infer<typeof CareerEntrySchema>
-export type ProjectEntry = z.infer<typeof ProjectEntrySchema>
 export type SiteContent = z.infer<typeof SiteContentSchema>
 
 function isMissingIncrementalCacheError(error: unknown): boolean {
@@ -107,24 +97,6 @@ async function getSiteContent(): Promise<SiteContent> {
   }
 }
 
-// Fetch about me content
-export async function getAboutMe(): Promise<AboutMeEntry> {
-  const siteContent = await getSiteContent()
-  return siteContent.about
-}
-
-// Fetch career entries
-export async function getCareerEntries(): Promise<CareerEntry[]> {
-  const siteContent = await getSiteContent()
-  return siteContent.career
-}
-
-// Fetch project entries
-export async function getProjects(): Promise<ProjectEntry[]> {
-  const siteContent = await getSiteContent()
-  return siteContent.projects
-}
-
 export async function getPublicSiteContent(): Promise<SiteContent> {
   return getSiteContent()
 }
@@ -138,14 +110,4 @@ export async function getAmaIntroData(): Promise<AmaIntroData> {
     console.warn(JSON.stringify({ event: 'ama_intro_site_content_fallback', errorName }))
     return FALLBACK_AMA_INTRO
   }
-}
-
-export {
-  buildAmaIntroData,
-  DEFAULT_AMA_STARTERS,
-  FALLBACK_AMA_INTRO,
-  PUBLIC_GITHUB_PROFILE_URL,
-  sanitizeAboutDescription,
-  type AmaIntroData,
-  type AmaIntroStarter,
 }

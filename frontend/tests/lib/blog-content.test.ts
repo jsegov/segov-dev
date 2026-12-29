@@ -1,25 +1,24 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { BlobNotFoundError, get as getBlob, list } from '@vercel/blob'
+import { BlobNotFoundError, type get as getBlob } from '@vercel/blob'
 import type * as VercelBlobModule from '@vercel/blob'
-import {
-  getAllBlogSlugs,
-  getBlogPostBySlug,
-  getBlogPosts,
-  MAX_BLOG_POST_BLOB_BYTES,
-  resetBlogPrefixWarningForTests,
-} from '@/lib/blog-content'
+import { getAllBlogSlugs, getBlogPostBySlug, getBlogPosts } from '@/lib/blog-content'
+
+const { getBlobMock, listBlobMock } = vi.hoisted(() => ({
+  getBlobMock: vi.fn<typeof VercelBlobModule.get>(),
+  listBlobMock: vi.fn<typeof VercelBlobModule.list>(),
+}))
 
 vi.mock('@vercel/blob', async (importOriginal) => {
   const actual = await importOriginal<typeof VercelBlobModule>()
   return {
     ...actual,
-    get: vi.fn(),
-    list: vi.fn(),
+    get: getBlobMock,
+    list: listBlobMock,
   }
 })
 
-const getBlobMock = vi.mocked(getBlob)
-const listBlobMock = vi.mocked(list)
+const MAX_BLOG_POST_BLOB_BYTES = 2 * 1024 * 1024
+
 const consoleErrorMock = vi.spyOn(console, 'error').mockImplementation(() => {})
 const consoleWarnMock = vi.spyOn(console, 'warn').mockImplementation(() => {})
 
@@ -36,10 +35,10 @@ function createListBlob(pathname: string) {
 
 describe('blog content backed by Vercel Blob', () => {
   beforeEach(() => {
-    vi.clearAllMocks()
+    getBlobMock.mockReset()
+    listBlobMock.mockReset()
     consoleErrorMock.mockClear()
     consoleWarnMock.mockClear()
-    resetBlogPrefixWarningForTests()
     delete process.env.BLOB_BLOG_PREFIX
   })
 
@@ -166,9 +165,12 @@ Blob body`).body,
   })
 
   it('returns empty results and logs a one-time structured warning when BLOB_BLOG_PREFIX is missing', async () => {
-    await expect(getBlogPosts()).resolves.toEqual([])
-    await expect(getAllBlogSlugs()).resolves.toEqual([])
-    await expect(getBlogPostBySlug('missing')).resolves.toBeNull()
+    vi.resetModules()
+    const blogContent = await import('@/lib/blog-content')
+
+    await expect(blogContent.getBlogPosts()).resolves.toEqual([])
+    await expect(blogContent.getAllBlogSlugs()).resolves.toEqual([])
+    await expect(blogContent.getBlogPostBySlug('missing')).resolves.toBeNull()
     expect(listBlobMock).not.toHaveBeenCalled()
     expect(getBlobMock).not.toHaveBeenCalled()
     expect(consoleWarnMock).toHaveBeenCalledTimes(1)
@@ -286,10 +288,14 @@ Malformed body`).body,
     expect(JSON.parse(String(consoleWarnMock.mock.calls[0]?.[0]))).toMatchObject({
       event: 'blog_post_blob_too_large',
       pathname: 'blog/too-large-header.md',
+      sizeBytes: MAX_BLOG_POST_BLOB_BYTES + 1,
+      maxBytes: MAX_BLOG_POST_BLOB_BYTES,
     })
     expect(JSON.parse(String(consoleWarnMock.mock.calls[1]?.[0]))).toMatchObject({
       event: 'blog_post_blob_too_large',
       pathname: 'blog/too-large-stream.md',
+      sizeBytes: MAX_BLOG_POST_BLOB_BYTES + 16,
+      maxBytes: MAX_BLOG_POST_BLOB_BYTES,
     })
   })
 

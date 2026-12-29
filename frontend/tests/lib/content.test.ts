@@ -4,17 +4,10 @@ import {
   buildAmaIntroData,
   DEFAULT_AMA_STARTERS,
   FALLBACK_AMA_INTRO,
-  getAboutMe,
-  getAmaIntroData,
-  getCareerEntries,
-  getProjects,
-  getPublicSiteContent,
   PUBLIC_GITHUB_PROFILE_URL,
   sanitizeAboutDescription,
-  SITE_CONTENT_CACHE_TAG,
-  SITE_CONTENT_REVALIDATE_SECONDS,
-  type SiteContent,
-} from '@/lib/content'
+} from '@/lib/ama-intro'
+import { getAmaIntroData, getPublicSiteContent, type SiteContent } from '@/lib/content'
 
 vi.mock('@vercel/edge-config', () => ({
   get: vi.fn(),
@@ -54,37 +47,20 @@ describe('content loaders backed by Edge Config', () => {
     getEdgeConfigMock.mockResolvedValue(siteContentFixture)
   })
 
-  it('exports 5-minute ISR cache metadata for site content', () => {
-    expect(SITE_CONTENT_REVALIDATE_SECONDS).toBe(300)
-    expect(SITE_CONTENT_CACHE_TAG).toBe('site-content')
-  })
-
-  it('returns about content from the siteContent payload', async () => {
-    await expect(getAboutMe()).resolves.toEqual(siteContentFixture.about)
-    expect(getEdgeConfigMock).toHaveBeenCalledWith('siteContent')
-  })
-
-  it('returns career entries from the siteContent payload', async () => {
-    await expect(getCareerEntries()).resolves.toEqual(siteContentFixture.career)
-  })
-
-  it('returns projects from the siteContent payload', async () => {
-    await expect(getProjects()).resolves.toEqual(siteContentFixture.projects)
-  })
-
   it('returns full public site content from the siteContent payload', async () => {
     await expect(getPublicSiteContent()).resolves.toEqual(siteContentFixture)
+    expect(getEdgeConfigMock).toHaveBeenCalledWith('siteContent')
   })
 
   it('throws when EDGE_CONFIG is missing or blank', async () => {
     delete process.env.EDGE_CONFIG
 
-    await expect(getAboutMe()).rejects.toThrow(
+    await expect(getPublicSiteContent()).rejects.toThrow(
       'EDGE_CONFIG env var is required to load site content',
     )
 
     process.env.EDGE_CONFIG = '   '
-    await expect(getAboutMe()).rejects.toThrow(
+    await expect(getPublicSiteContent()).rejects.toThrow(
       'EDGE_CONFIG env var is required to load site content',
     )
     expect(getEdgeConfigMock).not.toHaveBeenCalled()
@@ -93,13 +69,15 @@ describe('content loaders backed by Edge Config', () => {
   it('throws when the siteContent key is missing', async () => {
     getEdgeConfigMock.mockResolvedValueOnce(undefined)
 
-    await expect(getAboutMe()).rejects.toThrow('Edge Config key "siteContent" is missing')
+    await expect(getPublicSiteContent()).rejects.toThrow('Edge Config key "siteContent" is missing')
   })
 
   it('throws when the siteContent payload resolves to null', async () => {
     getEdgeConfigMock.mockResolvedValueOnce(null)
 
-    await expect(getAboutMe()).rejects.toThrow('Edge Config key "siteContent" resolved to null')
+    await expect(getPublicSiteContent()).rejects.toThrow(
+      'Edge Config key "siteContent" resolved to null',
+    )
   })
 
   it('throws when the siteContent payload is invalid', async () => {
@@ -109,7 +87,9 @@ describe('content loaders backed by Edge Config', () => {
       projects: [],
     })
 
-    await expect(getAboutMe()).rejects.toThrow('Edge Config key "siteContent" has invalid shape')
+    await expect(getPublicSiteContent()).rejects.toThrow(
+      'Edge Config key "siteContent" has invalid shape',
+    )
   })
 
   it('registers unstable_cache with 300s revalidate and site-content tag and propagates transient errors without caching them', async () => {

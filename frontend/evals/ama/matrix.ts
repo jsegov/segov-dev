@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { amaEvalDataset } from './dataset'
+import { amaEvalDataset, SELECTION_DATASET_SHA256 } from './dataset'
 import { buildBehavioralEvidence, readEvidenceBindings } from './evidence'
 import { sha256 } from './hashes'
 import { assertFrozenFinalSuite, FINAL_RELEASE_DATASET_SHA256 } from './release'
-import { getRedactedSummary, RESULTS_DIR, runAmaEvalSuite, SELECTION_DATASET_SHA256 } from './run'
+import { getRedactedSummary, RESULTS_DIR, runAmaEvalSuite } from './run'
 import type { AmaEvalSummary } from './types'
 
 export const AMA_BUDGETS = [512, 1024, 1536, 2400] as const
