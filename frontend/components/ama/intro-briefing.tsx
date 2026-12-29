@@ -1,13 +1,8 @@
 'use client'
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowUpRight, Github, Linkedin } from 'lucide-react'
-import { XIcon } from '@/components/x-icon'
-import {
-  PUBLIC_LINKEDIN_PROFILE_URL,
-  PUBLIC_X_PROFILE_URL,
-  type AmaIntroData,
-} from '@/lib/ama-intro'
+import { ArrowUpRight } from 'lucide-react'
+import type { AmaIntroData } from '@/lib/ama-intro'
 import { cn } from '@/lib/utils'
 
 export const INTRO_SEEN_STORAGE_KEY = 'segov-dev:intro-seen:v1'
@@ -43,10 +38,6 @@ function prefersReducedMotion(): boolean {
   } catch {
     return false
   }
-}
-
-function formatGitHubDisplay(url: string): string {
-  return url.replace(/^https?:\/\/(?:www\.)?/i, '').replace(/\/+$/, '')
 }
 
 function tokenizeParagraph(paragraph: string): string[] {
@@ -212,8 +203,6 @@ export function IntroBriefing({
     [isAnimating, revealedTokens, tokenizedParagraphs],
   )
 
-  const githubDisplay = formatGitHubDisplay(intro.githubProfileUrl)
-
   return (
     <section
       aria-label="Introduction"
@@ -230,45 +219,6 @@ export function IntroBriefing({
         </h1>
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-xs text-muted-foreground sm:text-[13px]">
           <span>{intro.headline}</span>
-          <span aria-hidden="true" className="text-muted-foreground/50">
-            ·
-          </span>
-          <a
-            href={intro.githubProfileUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-label="GitHub"
-            title="GitHub"
-            className="inline-flex items-center gap-1.5 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <Github className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>{githubDisplay}</span>
-          </a>
-          <span aria-hidden="true" className="text-muted-foreground/50">
-            ·
-          </span>
-          <span className="inline-flex items-center gap-2.5">
-            <a
-              href={PUBLIC_LINKEDIN_PROFILE_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              aria-label="LinkedIn"
-              title="LinkedIn"
-              className="inline-flex items-center text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <Linkedin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            </a>
-            <a
-              href={PUBLIC_X_PROFILE_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              aria-label="X"
-              title="X"
-              className="inline-flex items-center text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <XIcon className="h-3.5 w-3.5 shrink-0" />
-            </a>
-          </span>
           {isAnimating && (
             <button
               type="button"
