@@ -8,10 +8,7 @@ import { ThemeToggle } from '@/components/theme-toggle'
 
 const GITHUB_PROFILE_URL = 'https://github.com/jsegov'
 
-const navItems = [
-  { name: 'Home', path: '/' },
-  { name: 'Blog', path: '/blog' },
-]
+const navItems = [{ name: 'Blog', path: '/blog' }]
 
 export interface NavbarProps {
   onNewChat?: () => void
@@ -47,6 +44,7 @@ export function Navbar({ onNewChat }: NavbarProps = {}) {
         <div className="flex items-center">
           <Link
             href="/"
+            aria-current={isActivePath('/') ? 'page' : undefined}
             className="font-mono text-sm font-bold text-foreground hover:opacity-80 transition-opacity"
             onClick={() => setIsMenuOpen(false)}
           >

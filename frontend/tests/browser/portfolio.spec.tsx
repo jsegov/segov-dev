@@ -326,7 +326,8 @@ test('keeps /blog intact and renders a clean 404 without retired links', async (
   await expect(nav).toContainText('~/segov/blog:$')
   await expect(page.getByRole('heading', { level: 1, name: 'Blog' })).toBeVisible()
 
-  await nav.getByRole('link', { name: 'Home', exact: true }).click()
+  await expect(nav.getByRole('link', { name: 'Home', exact: true })).toHaveCount(0)
+  await nav.getByRole('link', { name: '~/segov/blog:$', exact: true }).click()
   await expect(page).toHaveURL((url) => url.pathname === '/')
   await expect(page.getByRole('heading', { level: 1, name: 'Jonathan Segovia' })).toBeVisible()
 
