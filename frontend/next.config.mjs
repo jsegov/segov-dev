@@ -36,6 +36,13 @@ const nextConfig = {
   },
   output: 'standalone',
   outputFileTracingRoot: fileURLToPath(new URL('../', import.meta.url)),
+  async redirects() {
+    return [
+      { source: '/ama', destination: '/', permanent: true },
+      { source: '/career', destination: '/', permanent: true },
+      { source: '/projects', destination: '/', permanent: true },
+    ]
+  },
   async headers() {
     return [
       {

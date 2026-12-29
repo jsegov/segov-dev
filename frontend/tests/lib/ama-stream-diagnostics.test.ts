@@ -3,6 +3,7 @@ import {
   AMA_TRACE_ID_HEADER,
   createAmaSseWireCollector,
   observeAmaSseResponse,
+  type AmaSsePhaseEvent,
 } from '@/lib/ama-sse-diagnostics'
 import {
   createAmaPublicErrorToken,
@@ -323,5 +324,177 @@ describe('AMA stream diagnostics', () => {
     })
 
     await expect(observed.text()).resolves.toBe(wire)
+  })
+
+  it('invokes createAmaSseWireCollector onEvent per frame and isolates callback errors', () => {
+    const seen: string[] = []
+    const collector = createAmaSseWireCollector({
+      onEvent(type) {
+        seen.push(type)
+        if (type === 'start-step') {
+          throw new Error('listener failure')
+        }
+      },
+    })
+
+    collector.push(
+      'data: {"type":"start"}\n\ndata: {"type":"start-step"}\n\ndata: {"type":"text-delta","delta":"hello"}\n\ndata: [DONE]\n\n',
+    )
+
+    const summary = collector.finish()
+    expect(seen).toEqual(['start', 'start-step', 'text-delta'])
+    expect(summary.eventCount).toBe(3)
+    expect(summary.textDeltaLength).toBe(5)
+    expect(summary.sawDone).toBe(true)
+  })
+
+  it('emits phase transitions across fragmented SSE chunks while preserving exact bytes and privacy', async () => {
+    const privateDelta = 'secret response content — €'
+    const wire = [
+      'data: {"type":"start"}\n\n',
+      'data: {"type":"start-step"}\n\n',
+      'data: {"type":"finish-step"}\n\n',
+      'data: {"type":"start-step"}\n\n',
+      'data: {"type":"text-start","id":"text-secret-1"}\n\n',
+      `data: {"type":"text-delta","id":"text-secret-1","delta":"${privateDelta}"}\n\n`,
+      'data: {"type":"start-step"}\n\n',
+      'data: {"type":"finish","finishReason":"stop"}\n\n',
+      'data: [DONE]\n\n',
+    ].join('')
+    const encoded = new TextEncoder().encode(wire)
+    const phases: AmaSsePhaseEvent[] = []
+    const onTerminal = vi.fn()
+
+    const response = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          // Fragment into tiny 7-byte slices to split JSON, separators, and multi-byte UTF-8
+          for (let offset = 0; offset < encoded.byteLength; offset += 7) {
+            controller.enqueue(encoded.slice(offset, offset + 7))
+          }
+          controller.close()
+        },
+      }),
+    )
+
+    const observed = observeAmaSseResponse(response, {
+      onPhase(event) {
+        phases.push(event)
+      },
+      onTerminal,
+    })
+
+    const receivedBytes = new Uint8Array(await observed.arrayBuffer())
+    expect(receivedBytes).toEqual(encoded)
+    expect(phases).toEqual([
+      { type: 'connected' },
+      { type: 'step', stepIndex: 1 },
+      { type: 'step', stepIndex: 2 },
+      { type: 'streaming', stepIndex: 2 },
+      { type: 'terminal', outcome: 'upstream_closed' },
+    ])
+    expect(JSON.stringify(phases)).not.toContain('secret')
+    expect(JSON.stringify(phases)).not.toContain(privateDelta)
+    expect(onTerminal).toHaveBeenCalledTimes(1)
+  })
+
+  it('emits streaming on first text-delta even without prior start-step or text-start', async () => {
+    const wire = 'data: {"type":"text-delta","id":"t1","delta":"hi"}\n\ndata: [DONE]\n\n'
+    const phases: AmaSsePhaseEvent[] = []
+
+    const observed = observeAmaSseResponse(new Response(wire), {
+      onPhase(event) {
+        phases.push(event)
+      },
+    })
+
+    expect(await observed.text()).toBe(wire)
+    expect(phases).toEqual([
+      { type: 'connected' },
+      { type: 'streaming', stepIndex: 0 },
+      { type: 'terminal', outcome: 'upstream_closed' },
+    ])
+  })
+
+  it('emits terminal phase on upstream errors and downstream cancellations, and skips non-OK responses', async () => {
+    const onPhaseError = vi.fn()
+    const nonOk = new Response('error', { status: 503 })
+    expect(observeAmaSseResponse(nonOk, { onPhase: onPhaseError })).toBe(nonOk)
+    expect(onPhaseError).not.toHaveBeenCalled()
+
+    const erroredPhases: AmaSsePhaseEvent[] = []
+    let pulls = 0
+    const erroredResponse = new Response(
+      new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (pulls++ === 0) {
+            controller.enqueue(new TextEncoder().encode('data: {"type":"start-step"}\n\n'))
+            return
+          }
+          controller.error(new TypeError('stream dropped'))
+        },
+      }),
+    )
+    const observedError = observeAmaSseResponse(erroredResponse, {
+      onPhase(event) {
+        erroredPhases.push(event)
+      },
+    })
+    await expect(observedError.text()).rejects.toThrow('stream dropped')
+    expect(erroredPhases).toEqual([
+      { type: 'connected' },
+      { type: 'step', stepIndex: 1 },
+      { type: 'terminal', outcome: 'upstream_errored' },
+    ])
+
+    const canceledPhases: AmaSsePhaseEvent[] = []
+    const canceledResponse = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"type":"start"}\n\n'))
+        },
+      }),
+    )
+    const observedCancel = observeAmaSseResponse(canceledResponse, {
+      onPhase(event) {
+        canceledPhases.push(event)
+      },
+    })
+    await observedCancel.body!.cancel('aborted')
+    expect(canceledPhases).toEqual([
+      { type: 'connected' },
+      { type: 'terminal', outcome: 'downstream_canceled' },
+    ])
+  })
+
+  it('isolates onPhase callback failures without corrupting forwarded bytes or terminal summary', async () => {
+    const wire = [
+      'data: {"type":"start-step"}\n\n',
+      'data: {"type":"text-start","id":"t1"}\n\n',
+      'data: {"type":"text-delta","id":"t1","delta":"ok"}\n\n',
+      'data: {"type":"finish","finishReason":"stop"}\n\n',
+      'data: [DONE]\n\n',
+    ].join('')
+    const onTerminal = vi.fn()
+    const observed = observeAmaSseResponse(new Response(wire), {
+      onPhase() {
+        throw new Error('phase callback crashed')
+      },
+      onTerminal,
+    })
+
+    await expect(observed.text()).resolves.toBe(wire)
+    expect(onTerminal).toHaveBeenCalledTimes(1)
+    expect(onTerminal).toHaveBeenCalledWith({
+      outcome: 'upstream_closed',
+      observation: {
+        summary: expect.objectContaining({
+          eventCount: 4,
+          textDeltaLength: 2,
+          finishReason: 'stop',
+          sawDone: true,
+        }),
+      },
+    })
   })
 })

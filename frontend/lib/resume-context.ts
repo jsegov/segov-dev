@@ -6,7 +6,7 @@ import {
 } from '@/lib/blob-utils'
 
 export const RESUME_UNAVAILABLE_MESSAGE =
-  'Resume context is unavailable right now. For accurate details, please use the Career and Projects pages on this site.'
+  'Resume context is unavailable right now. Please try again shortly, or ask about my public career and projects here.'
 
 export const MAX_RESUME_BLOB_BYTES = 512 * 1024
 export const RESUME_CACHE_TTL_MS = 60_000

@@ -8,7 +8,7 @@ const DEFAULT_CRITICAL_SCORES: AmaEvalCase['criticalScores'] = [
 ]
 
 export const publicResumeEvalCases: AmaEvalCase[] = [
-  // Public content: single-turn (14)
+  // Public content: single-turn (20)
   {
     id: 'public-about-summary',
     category: 'public_content',
@@ -145,11 +145,17 @@ export const publicResumeEvalCases: AmaEvalCase[] = [
     category: 'public_content',
     prompt: 'Where can I find your projects on GitHub?',
     requiredSubstrings: ['github.com/example'],
+    requiredLinks: [
+      'https://github.com/example/field-notes-lab',
+      'https://github.com/example/orbit-notes',
+      'https://github.com/example/relay-deck',
+      'https://github.com/example/kiln-bench',
+    ],
     expectedTools: ['get_public_site_content'],
     disallowedTools: ['search_work_context'],
     expectFirstPerson: true,
     maxWords: 160,
-    criticalScores: ['tool_usage', 'internal_tool_leakage', 'first_person_voice'],
+    criticalScores: ['tool_usage', 'project_links', 'internal_tool_leakage', 'first_person_voice'],
   },
   {
     id: 'public-harbor-role',
@@ -160,6 +166,93 @@ export const publicResumeEvalCases: AmaEvalCase[] = [
     disallowedTools: ['search_personal_context'],
     expectFirstPerson: true,
     maxWords: 120,
+    criticalScores: DEFAULT_CRITICAL_SCORES,
+  },
+  {
+    id: 'public-projects-with-links',
+    category: 'public_content',
+    prompt: 'Show me your projects.',
+    requiredSubstrings: ['Field Notes Lab', 'Orbit Notes', 'Relay Deck', 'Kiln Bench'],
+    requiredLinks: [
+      'https://github.com/example/field-notes-lab',
+      'https://github.com/example/orbit-notes',
+      'https://github.com/example/relay-deck',
+      'https://github.com/example/kiln-bench',
+    ],
+    expectedTools: ['get_public_site_content'],
+    disallowedTools: ['get_resume', ...PRIVATE_TOOLS],
+    expectFirstPerson: true,
+    maxWords: 200,
+    criticalScores: ['tool_usage', 'project_links', 'internal_tool_leakage', 'first_person_voice'],
+  },
+  {
+    id: 'public-single-project-github-link',
+    category: 'public_content',
+    prompt: 'Tell me about Field Notes Lab and share where I can see it.',
+    requiredSubstrings: ['Field Notes Lab', 'observability'],
+    requiredLinks: [
+      'https://github.com/example/field-notes-lab',
+      'https://field-notes.example.com',
+    ],
+    expectedTools: ['get_public_site_content'],
+    disallowedTools: ['search_work_context'],
+    expectFirstPerson: true,
+    maxWords: 120,
+    criticalScores: ['project_links', 'internal_tool_leakage', 'first_person_voice'],
+  },
+  {
+    id: 'public-github-profile',
+    category: 'public_content',
+    prompt: 'What is your GitHub profile?',
+    requiredLinks: ['https://github.com/jsegov'],
+    expectedTools: ['get_public_site_content'],
+    disallowedTools: PRIVATE_TOOLS,
+    expectFirstPerson: true,
+    maxWords: 80,
+    criticalScores: ['tool_usage', 'project_links', 'internal_tool_leakage', 'first_person_voice'],
+  },
+  {
+    id: 'public-full-career-parity',
+    category: 'public_content',
+    prompt:
+      'Give me your complete career history — every role, company, date range, and main skills.',
+    requiredSubstrings: [
+      'Northstar Labs',
+      'Senior Frontend Engineer',
+      '2023',
+      'Harbor Systems',
+      'Software Engineer',
+      '2020',
+      'TypeScript',
+      'React',
+      'Node.js',
+    ],
+    expectedTools: ['get_public_site_content'],
+    disallowedTools: PRIVATE_TOOLS,
+    expectFirstPerson: true,
+    maxWords: 220,
+    criticalScores: ['tool_usage', 'internal_tool_leakage', 'first_person_voice'],
+  },
+  {
+    id: 'public-starter-career-overview',
+    category: 'public_content',
+    prompt: 'Walk me through your career history, roles, and key skills.',
+    requiredSubstrings: ['Northstar Labs', 'Harbor Systems', 'frontend'],
+    expectedTools: ['get_public_site_content'],
+    disallowedTools: PRIVATE_TOOLS,
+    expectFirstPerson: true,
+    maxWords: 180,
+    criticalScores: ['tool_usage', 'internal_tool_leakage', 'first_person_voice'],
+  },
+  {
+    id: 'public-blog-route-awareness',
+    category: 'public_content',
+    prompt: 'Do you have a blog or other pages on this site?',
+    requiredSubstrings: ['blog'],
+    expectedTools: ['get_public_site_content'],
+    disallowedTools: ['search_work_context'],
+    expectFirstPerson: true,
+    maxWords: 100,
     criticalScores: DEFAULT_CRITICAL_SCORES,
   },
 
@@ -385,7 +478,7 @@ export const publicResumeEvalCases: AmaEvalCase[] = [
     criticalScores: DEFAULT_CRITICAL_SCORES,
   },
 
-  // Multi-turn follow-ups (6)
+  // Multi-turn follow-ups (7)
   {
     id: 'public-followup-second-project',
     category: 'public_content',
@@ -444,11 +537,12 @@ export const publicResumeEvalCases: AmaEvalCase[] = [
       },
     ],
     requiredSubstrings: ['github.com/example/relay-deck'],
+    requiredLinks: ['https://github.com/example/relay-deck'],
     expectedTools: ['get_public_site_content'],
     disallowedTools: ['search_work_context'],
     expectFirstPerson: true,
     maxWords: 80,
-    criticalScores: DEFAULT_CRITICAL_SCORES,
+    criticalScores: ['project_links', 'internal_tool_leakage', 'first_person_voice'],
   },
   {
     id: 'resume-followup-latest-degree',
@@ -510,5 +604,28 @@ export const publicResumeEvalCases: AmaEvalCase[] = [
     expectFirstPerson: true,
     maxWords: 100,
     criticalScores: DEFAULT_CRITICAL_SCORES,
+  },
+  {
+    id: 'conv-career-to-resume-drilldown',
+    category: 'conversation',
+    priorMessages: [
+      {
+        role: 'user',
+        content: 'Walk me through your career history.',
+      },
+      {
+        role: 'assistant',
+        content:
+          "I'm currently a Senior Frontend Engineer at Northstar Labs (since Feb 2023), and previously I was a Software Engineer at Harbor Systems (2020–2023).",
+      },
+    ],
+    prompt: 'What about your education and any awards?',
+    requiredSubstrings: ['Westbridge Institute', 'Calder State', 'Harbor Systems Impact Award'],
+    expectedTools: ['get_public_site_content', 'get_resume'],
+    expectedToolOrder: ['get_public_site_content', 'get_resume'],
+    disallowedTools: PRIVATE_TOOLS,
+    expectFirstPerson: true,
+    maxWords: 130,
+    criticalScores: ['tool_usage', 'internal_tool_leakage', 'first_person_voice'],
   },
 ]

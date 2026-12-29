@@ -5,8 +5,8 @@ Instructions in this file apply to everything under `frontend/`.
 ## Frontend Overview
 
 - Next.js 15 App Router app with TypeScript and Tailwind CSS.
-- `about`, `career`, and `projects` content comes from Vercel Edge Config key `siteContent`.
-- Blog content comes from private Vercel Blob storage using `BLOB_BLOG_PREFIX`.
+- `about`, `career`, and `projects` content comes from Vercel Edge Config key `siteContent` to power the AMA homepage (`/`) intro (with static fallback in `frontend/lib/ama-intro.ts`) and the `get_public_site_content` tool; legacy `/ama`, `/career`, and `/projects` routes permanently redirect (`308`) to `/`.
+- Blog content (`/blog` and `/blog/[slug]`) comes from private Vercel Blob storage using `BLOB_BLOG_PREFIX`.
 - Additional AMA context comes from private Vercel Blob storage under two hard-coded prefixes: `work/` (work docs) and `personal/` (side-project docs).
 - AMA chat is frontend-only:
   - API routes:
@@ -28,15 +28,15 @@ Instructions in this file apply to everything under `frontend/`.
 
 - Use AI SDK Agents (`ToolLoopAgent`) for chat orchestration.
 - Use `createAgentUIStreamResponse` for `/api/chat` streaming responses.
-- Keep the AMA page on `useChat` with `DefaultChatTransport`.
+- Keep the AMA homepage (`/`, `frontend/components/ama/ama-workspace.tsx`) on `useChat` with `DefaultChatTransport`.
 - Resume context must come from private Blob via `BLOB_RESUME_PATH`.
 - Work context must come from private Blob under the hard-coded `work/` prefix; personal/side-project context from the hard-coded `personal/` prefix. Do not reintroduce an env var for these.
 - Do not reintroduce backend proxy, Cloud Run, WIF, MCP, or vLLM coupling in the frontend app (optional fine-tuned endpoints plug in strictly through the OpenAI-compatible `AMA_INFERENCE_*` seam).
 
 ## UX Rules
 
-- Preserve existing terminal-inspired AMA and site visual style unless requested otherwise.
-- Keep assistant responses concise and terminal-friendly, using limited Markdown rendered via `Streamdown` (short headings, bullets, bold text, links, and inline code; images and raw HTML are disallowed).
+- Preserve the hybrid `Geist` + `JetBrains Mono` terminal-inspired AMA and site visual style unless requested otherwise.
+- Keep assistant responses concise and terminal-friendly, using limited Markdown rendered via `react-markdown` + `remark-gfm` (`frontend/components/ama/ama-markdown.tsx`) with short headings, bullets, bold text, links (rendering safe GitHub links as inline monospace pills), and inline/fenced code; images and raw HTML are disallowed.
 
 ## Testing
 

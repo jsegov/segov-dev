@@ -79,7 +79,7 @@ export default async function BlogPostPage({ params }: { params: Promise<{ slug:
           <article>
             <h1 className="text-3xl font-bold mb-4">{post.title}</h1>
 
-            <div className="flex items-center text-sm text-muted-foreground mb-8 space-x-4 pb-4 border-b border-border/30">
+            <div className="flex items-center text-sm text-muted-foreground mb-8 space-x-4 pb-4 border-b border-border">
               <span>{formatBlogDate(post.publishedDate)}</span>
               <span className="mx-2">•</span>
               <span>{readingTime} min read</span>

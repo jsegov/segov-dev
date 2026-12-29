@@ -389,7 +389,7 @@ describe('AMA agent retrieval loop', () => {
   it('refuses to execute a hallucinated resume call before public retrieval', async () => {
     setModelResponses([
       createToolCall('premature-resume', 'get_resume'),
-      createAnswer('Please check my Career page for my background.'),
+      createAnswer('Ask me about my public background or check my GitHub profile.'),
     ])
     const { createAmaAgent } = await import('@/lib/ama-agent')
     const getPublicSiteContent = vi.fn(async () => publicContent())
@@ -632,7 +632,7 @@ describe('AMA agent retrieval loop', () => {
       ...Array.from({ length: 4 }, (_, index) =>
         createToolCall(`invalid-public-${index}`, 'get_public_site_content', 'not-an-object'),
       ),
-      createAnswer('Please check my Career page for my background.'),
+      createAnswer('Ask me about my public background or check my GitHub profile.'),
     ])
     const { createAmaAgent } = await import('@/lib/ama-agent')
     const getPublicSiteContent = vi.fn(async () => publicContent())

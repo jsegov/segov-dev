@@ -112,18 +112,28 @@ describe('createAmaAgent', () => {
   })
 
   it('requires first-person answers while preserving the exact refusal and disclosure policy', async () => {
-    const { AMA_INSTRUCTIONS, OUT_OF_SCOPE_MESSAGE, createAmaAgent } = await import(
-      '@/lib/ama-agent'
-    )
+    const {
+      AMA_INSTRUCTIONS,
+      OUT_OF_SCOPE_MESSAGE,
+      PUBLIC_SITE_CONTENT_UNAVAILABLE_MESSAGE,
+      createAmaAgent,
+    } = await import('@/lib/ama-agent')
 
     createAmaAgent()
 
     expect(OUT_OF_SCOPE_MESSAGE).toBe(
       'Error: Query outside permitted scope. This terminal only responds to questions about me, Jonathan Segovia.',
     )
+    expect(PUBLIC_SITE_CONTENT_UNAVAILABLE_MESSAGE).toContain('https://github.com/jsegov')
+    expect(PUBLIC_SITE_CONTENT_UNAVAILABLE_MESSAGE).not.toMatch(/career|projects\s+pages?/i)
     expect(AMA_INSTRUCTIONS).toContain('Answer as Jonathan in the first person')
     expect(AMA_INSTRUCTIONS).toContain('first-person pronouns such as "I", "me", and "my"')
     expect(AMA_INSTRUCTIONS).toContain('Never describe me as "he", "him", or "his"')
+    expect(AMA_INSTRUCTIONS).toContain('[Project Name](https://github.com/...)')
+    expect(AMA_INSTRUCTIONS).toContain('unless the user asks for plain text or no links')
+    expect(AMA_INSTRUCTIONS).toContain('Never invent or guess URLs.')
+    expect(AMA_INSTRUCTIONS).toContain('Never refer to Career or Projects pages.')
+    expect(AMA_INSTRUCTIONS).not.toContain('Career and Projects pages')
     expect(AMA_INSTRUCTIONS).toContain('Prefer: "I worked on scaling a real-time data pipeline')
     expect(AMA_INSTRUCTIONS).toContain('Avoid: "I built a 3-tier Kafka → Redis pipeline')
     expect(AMA_INSTRUCTIONS).toContain('Customer, account, or partner names, or other identifiers')
@@ -157,6 +167,7 @@ describe('createAmaAgent', () => {
       ).toBeUndefined()
     }
     expect(AMA_PROMPT_MANIFEST.callSettings).toEqual({ maxOutputTokens: 1536 })
+    expect(AMA_PROMPT_MANIFEST.toolAvailabilityPolicy).toBe('source-plan-v4')
     expect(() => JSON.stringify(AMA_PROMPT_MANIFEST)).not.toThrow()
     expect(AMA_SYSTEM_PROMPT_VERSION).toMatch(/^[a-f0-9]{64}$/)
   })
@@ -489,13 +500,61 @@ describe('createAmaAgent', () => {
       content: expect.stringContaining('Public about copy'),
     })
     expect(result).toMatchObject({
+      content: expect.stringContaining('GitHub Profile: https://github.com/jsegov'),
+    })
+    expect(result).toMatchObject({
+      content: expect.stringContaining('Blog: /blog'),
+    })
+    expect(result).toMatchObject({
       content: expect.stringContaining('segov.dev'),
     })
   })
 
+  it('omits empty or whitespace project GitHub links and sanitizes legacy about copy in public site content', async () => {
+    getPublicSiteContentMock.mockResolvedValueOnce({
+      about: {
+        description: 'I build systems. Visit the AMA page to ask questions.',
+      },
+      career: [],
+      projects: [
+        {
+          name: 'Beacon Canvas',
+          description: 'Website-only design tool',
+          skills: ['TypeScript'],
+          githubUrl: '',
+          websiteUrl: 'https://beacon.example',
+        },
+        {
+          name: 'Blank Link Project',
+          description: 'Internal prototype',
+          skills: [],
+          githubUrl: '   ',
+        },
+      ],
+    })
+    const { createAmaAgent } = await import('@/lib/ama-agent')
+
+    const agent = createAmaAgent() as {
+      tools: Record<string, { execute?: (...args: unknown[]) => Promise<unknown> | unknown }>
+    }
+
+    const result = (await agent.tools.get_public_site_content.execute?.({})) as {
+      content: string
+    }
+
+    expect(result.content).toContain('About: I build systems.')
+    expect(result.content).not.toContain('AMA page')
+    expect(result.content).toContain('Website: https://beacon.example')
+    expect(result.content).not.toContain('GitHub:')
+    expect(result.content).toContain('- Blank Link Project: Internal prototype')
+    expect(result.content).not.toContain('- Blank Link Project: Internal prototype ')
+  })
+
   it('returns deterministic unavailable output when public site content fails', async () => {
     getPublicSiteContentMock.mockRejectedValueOnce(new Error('edge config unavailable'))
-    const { createAmaAgent } = await import('@/lib/ama-agent')
+    const { PUBLIC_SITE_CONTENT_UNAVAILABLE_MESSAGE, createAmaAgent } = await import(
+      '@/lib/ama-agent'
+    )
 
     const agent = createAmaAgent() as {
       tools: Record<string, { execute?: (...args: unknown[]) => Promise<unknown> | unknown }>
@@ -506,7 +565,7 @@ describe('createAmaAgent', () => {
     expect(result).toMatchObject({
       available: false,
       source: 'edge_config_unavailable',
-      content: expect.stringContaining('Public site content is unavailable'),
+      content: PUBLIC_SITE_CONTENT_UNAVAILABLE_MESSAGE,
     })
   })
 

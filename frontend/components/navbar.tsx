@@ -2,17 +2,23 @@
 
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
-import { Menu, X } from 'lucide-react'
+import { Github, Linkedin, Menu, X } from 'lucide-react'
 import React, { useId, useRef, useState } from 'react'
 import { ThemeToggle } from '@/components/theme-toggle'
+import { XIcon } from '@/components/x-icon'
+import {
+  PUBLIC_GITHUB_PROFILE_URL,
+  PUBLIC_LINKEDIN_PROFILE_URL,
+  PUBLIC_X_PROFILE_URL,
+} from '@/lib/ama-intro'
 
-const navItems = [
-  { name: 'Home', path: '/' },
-  { name: 'Career', path: '/career' },
-  { name: 'Projects', path: '/projects' },
-  { name: 'Blog', path: '/blog' },
-  { name: 'AMA', path: '/ama' },
-]
+const navItems = [{ name: 'Blog', path: '/blog' }]
+
+const socialLinks = [
+  { name: 'GitHub', href: PUBLIC_GITHUB_PROFILE_URL, icon: Github },
+  { name: 'LinkedIn', href: PUBLIC_LINKEDIN_PROFILE_URL, icon: Linkedin },
+  { name: 'X', href: PUBLIC_X_PROFILE_URL, icon: XIcon },
+] as const
 
 export function Navbar() {
   const pathname = usePathname()
@@ -21,23 +27,17 @@ export function Navbar() {
   const menuButtonRef = useRef<HTMLButtonElement>(null)
 
   const isActivePath = (itemPath: string) =>
-    pathname === itemPath || (itemPath !== '/' && pathname.startsWith(`${itemPath}/`))
+    Boolean(pathname) &&
+    (pathname === itemPath || (itemPath !== '/' && pathname.startsWith(`${itemPath}/`)))
 
-  // Format the terminal prompt based on current path
-  const getTerminalPrompt = () => {
-    if (pathname === '/') {
-      return '~/segov/:$'
-    }
-
-    // Remove the leading slash and get the first segment of the path
-    const pathSegment = pathname.substring(1).split('/')[0]
-    return `~/segov/${pathSegment}:$`
-  }
+  // Only map known route prefixes so statically prerendered /_not-found HTML
+  // matches client hydration on arbitrary 404 paths.
+  const getTerminalPrompt = () => (isActivePath('/blog') ? '~/segov/blog:$' : '~/segov/:$')
 
   return (
     <nav
       aria-label="Main navigation"
-      className="terminal-window-header sticky top-0 z-10 bg-background/80 backdrop-blur-sm border-b border-border/30"
+      className="sticky top-0 z-20 shrink-0 h-12 bg-background/85 backdrop-blur-md border-b border-border flex items-center"
       onKeyDown={(event) => {
         if (event.key === 'Escape' && isMenuOpen) {
           event.preventDefault()
@@ -46,41 +46,65 @@ export function Navbar() {
         }
       }}
     >
-      <div className="container mx-auto flex justify-between items-center">
+      <div className="container mx-auto flex justify-between items-center px-4 sm:px-6">
         <div className="flex items-center">
-          {/* Removed the colored dots */}
-          <span className="font-bold text-foreground">{getTerminalPrompt()}</span>
+          <Link
+            href="/"
+            aria-current={isActivePath('/') ? 'page' : undefined}
+            className="font-mono text-sm font-bold text-foreground hover:opacity-80 transition-opacity"
+            onClick={() => setIsMenuOpen(false)}
+          >
+            {getTerminalPrompt()}
+          </Link>
         </div>
 
-        {/* Desktop Navigation */}
-        <div className="hidden md:flex items-center space-x-6">
-          {navItems.map((item) => {
-            const isActive = isActivePath(item.path)
+        <div className="flex items-center gap-3 md:gap-5">
+          {/* Desktop Navigation */}
+          <div className="hidden md:flex items-center gap-5">
+            {navItems.map((item) => {
+              const isActive = isActivePath(item.path)
 
-            return (
-              <Link
-                key={item.path}
-                href={item.path}
-                aria-current={isActive ? 'page' : undefined}
-                className={`nav-link ${isActive ? 'text-foreground font-bold' : 'text-muted-foreground'}`}
-              >
-                {item.name}
-              </Link>
-            )
-          })}
-          <ThemeToggle />
-        </div>
+              return (
+                <Link
+                  key={item.path}
+                  href={item.path}
+                  aria-current={isActive ? 'page' : undefined}
+                  className={`nav-link text-sm ${isActive ? 'text-foreground font-bold' : 'text-muted-foreground'}`}
+                >
+                  {item.name}
+                </Link>
+              )
+            })}
+            <div className="flex items-center gap-3.5">
+              {socialLinks.map((social) => {
+                const Icon = social.icon
+                return (
+                  <a
+                    key={social.name}
+                    href={social.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    aria-label={social.name}
+                    title={social.name}
+                    className="nav-link inline-flex items-center text-muted-foreground hover:text-foreground"
+                  >
+                    <Icon className="h-4 w-4" aria-hidden="true" />
+                  </a>
+                )
+              })}
+            </div>
+          </div>
 
-        {/* Mobile Navigation Toggle */}
-        <div className="flex items-center md:hidden gap-4">
           <ThemeToggle />
+
+          {/* Mobile Navigation Toggle */}
           <button
             ref={menuButtonRef}
             type="button"
             aria-label="Toggle navigation"
             aria-expanded={isMenuOpen}
             aria-controls={mobileMenuId}
-            className="text-foreground"
+            className="inline-flex items-center justify-center md:hidden text-foreground"
             onClick={() => setIsMenuOpen((open) => !open)}
           >
             {isMenuOpen ? <X size={24} /> : <Menu size={24} />}
@@ -92,7 +116,7 @@ export function Navbar() {
       {isMenuOpen && (
         <div
           id={mobileMenuId}
-          className="md:hidden absolute top-full left-0 right-0 bg-background border-t border-border/30 py-4 shadow-lg"
+          className="md:hidden absolute top-full left-0 right-0 bg-background border-t border-b border-border py-4 shadow-lg"
         >
           <div className="container mx-auto flex flex-col space-y-4 px-4">
             {navItems.map((item) => {
@@ -103,11 +127,27 @@ export function Navbar() {
                   key={item.path}
                   href={item.path}
                   aria-current={isActive ? 'page' : undefined}
-                  className={`nav-link ${isActive ? 'text-foreground font-bold' : 'text-muted-foreground'}`}
+                  className={`nav-link text-sm ${isActive ? 'text-foreground font-bold' : 'text-muted-foreground'}`}
                   onClick={() => setIsMenuOpen(false)}
                 >
                   {item.name}
                 </Link>
+              )
+            })}
+            {socialLinks.map((social) => {
+              const Icon = social.icon
+              return (
+                <a
+                  key={social.name}
+                  href={social.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="nav-link inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground"
+                  onClick={() => setIsMenuOpen(false)}
+                >
+                  <Icon className="h-4 w-4" aria-hidden="true" />
+                  <span>{social.name}</span>
+                </a>
               )
             })}
           </div>

@@ -34,16 +34,17 @@ describe('web metadata routes and security headers', () => {
     getAllBlogSlugsMock.mockResolvedValueOnce(['hello-world', 'second_post'])
 
     const entries = await sitemap()
+    const urls = entries.map((entry) => entry.url)
 
-    expect(entries.map((entry) => entry.url)).toEqual([
+    expect(urls).toEqual([
       'https://www.segov.dev',
-      'https://www.segov.dev/career',
-      'https://www.segov.dev/projects',
-      'https://www.segov.dev/ama',
       'https://www.segov.dev/blog',
       'https://www.segov.dev/blog/hello-world',
       'https://www.segov.dev/blog/second_post',
     ])
+    expect(urls).not.toContain('https://www.segov.dev/career')
+    expect(urls).not.toContain('https://www.segov.dev/projects')
+    expect(urls).not.toContain('https://www.segov.dev/ama')
   })
 
   it('falls back to core static routes in sitemap.xml when blog slugs fail to load', async () => {
@@ -54,14 +55,22 @@ describe('web metadata routes and security headers', () => {
       const entries = await sitemap()
       expect(entries.map((entry) => entry.url)).toEqual([
         'https://www.segov.dev',
-        'https://www.segov.dev/career',
-        'https://www.segov.dev/projects',
-        'https://www.segov.dev/ama',
         'https://www.segov.dev/blog',
       ])
     } finally {
       consoleErrorSpy.mockRestore()
     }
+  })
+
+  it('configures permanent redirects from retired /ama, /career, and /projects routes to /', async () => {
+    expect(typeof nextConfig.redirects).toBe('function')
+    const rules = await nextConfig.redirects!()
+
+    expect(rules).toEqual([
+      { source: '/ama', destination: '/', permanent: true },
+      { source: '/career', destination: '/', permanent: true },
+      { source: '/projects', destination: '/', permanent: true },
+    ])
   })
 
   it('configures baseline HTTP security headers across all routes', async () => {

@@ -222,4 +222,11 @@ describe('getResumeContextFromBlob', () => {
     )
     expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('resume/huge.md')
   })
+
+  it('does not direct users to retired Career or Projects pages in fallback copy', () => {
+    expect(RESUME_UNAVAILABLE_MESSAGE).not.toMatch(
+      /\b(?:career|projects)\s+(?:and\s+(?:career|projects)\s+)?pages?\b|\/(?:ama|career|projects)\b/i,
+    )
+    expect(RESUME_UNAVAILABLE_MESSAGE).toContain('public career and projects here')
+  })
 })

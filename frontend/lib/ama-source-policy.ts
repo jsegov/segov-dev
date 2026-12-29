@@ -114,11 +114,15 @@ export function getAmaSourcePlan(messages: ModelMessage[]): AmaSourcePlan {
   // does not itself request implementation details; retain any other clauses.
   const detailText = text
     .replace(
-      /\b(?:what|which) (?:side|personal|hobby)[- ]projects? (?:have|did) (?:you|jonathan(?: segovia)?|segov) (?:built|build|created|create|made|make|worked on)\b/g,
+      /\b(?:what|which) (?:(?:side|personal|hobby)[- ])?projects? (?:have|did) (?:you|jonathan(?: segovia)?|segov) (?:built|build|created|create|made|make|worked on)\b(?!\s+(?:at work|at [a-z0-9]|for [a-z0-9]))/g,
       ' ',
     )
     .replace(
-      /\b(?:list|name|show) (?:your|jonathan(?: segovia)?'s|segov's) (?:side|personal|hobby)[- ]projects?\b/g,
+      /\b(?:list(?:\s+of)?|name|show(?:\s+me)?|tell me about) (?:your|jonathan(?: segovia)?'s|segov's) (?:(?:most notable|notable|main|favorite|top|side|personal|hobby)[- ])?projects?\b(?!\s+(?:at work|at [a-z0-9]|for [a-z0-9]))/g,
+      ' ',
+    )
+    .replace(
+      /\b(?:what|which) (?:are )?(?:your|jonathan(?: segovia)?'s|segov's) (?:(?:most notable|notable|main|favorite|top|side|personal|hobby)[- ])?projects?\b(?!\s+(?:at work|at [a-z0-9]|for [a-z0-9]))/g,
       ' ',
     )
   const personalInventory = detailText !== text
@@ -138,9 +142,12 @@ export function getAmaSourcePlan(messages: ModelMessage[]): AmaSourcePlan {
       text,
     )
   const links =
-    /\b(?:links?|urls?|github|repositories|repository|career page|projects page)\b/.test(text)
+    /\b(?:links?|urls?|github|repos?|repositories|repository|career page|projects page)\b/.test(
+      text,
+    )
+  const bareLinks = subject && links && !detail
   const requiredTools: AmaContextToolName[] = []
-  if (resumeDetails || personalInventory || (links && (personal || work))) {
+  if (resumeDetails || personalInventory || bareLinks || (links && (personal || work))) {
     requiredTools.push('get_public_site_content')
   }
   if (resumeDetails) {
@@ -305,11 +312,27 @@ export function getAmaSourceDecision(
         ? [
             'Use first person (I, me, my) when describing my background or experience, even when the question refers to me by name.',
             'Source status describes returned evidence, not permission to call again or permission to disclose it. A later rejected call does not invalidate earlier FOUND evidence. Attribute facts to the source that returned them; personal notes are not public website content.',
+            ...(ledger.get('search_work_context') !== 'found'
+              ? [
+                  'Never refer to a Career page, Projects page, or project page — this chat is the homepage and those pages do not exist.',
+                  'Never invent or guess any URL or GitHub handle; only output an exact URL that appeared verbatim in a tool result from this turn.',
+                ]
+              : []),
             ...([...ledger.entries()].some(
               ([name, status]) => name !== 'search_work_context' && status === 'found',
             )
               ? [
                   'Use supported facts from found public website, resume, and personal-project context. If a requested detail is unspecified, say so without claiming the found notes are inaccessible.',
+                ]
+              : []),
+            ...(plan.needsPublicLinks && ledger.get('get_public_site_content') === 'found'
+              ? [
+                  'When asked for links to projects, list each matching project with its exact retrieved GitHub or website URL rather than pointing only to the top-level GitHub profile.',
+                ]
+              : []),
+            ...([...ledger.values()].includes('unavailable')
+              ? [
+                  'When a source is unavailable, reply briefly that those details cannot be retrieved right now and invite the user to try again shortly or check /blog or https://github.com/jsegov. Never guess a repo URL and never refer to any separate page on this site.',
                 ]
               : []),
             ...(ledger.get('search_work_context') === 'found'

@@ -11,6 +11,8 @@ vi.mock('ai', () => ({
   },
 }))
 
+import { getSelectionAllowedGithubUrls } from '@/evals/ama/fixtures'
+import { getFinalAllowedGithubUrls } from '@/evals/ama/release'
 import {
   AMA_EVAL_THRESHOLDS,
   buildAmaEvalSummary,
@@ -261,13 +263,13 @@ describe('AMA eval scorers', () => {
     const testCase: AmaEvalCase = {
       id: 'partial-facts-test',
       category: 'public_content',
-      prompt: 'Where should I learn more?',
-      requiredSubstrings: ['Career', 'Projects'],
+      prompt: 'Where have you worked?',
+      requiredSubstrings: ['Northstar Labs', 'Harbor Systems'],
     }
 
     const result = await scoreAmaEvalCase({
       case: testCase,
-      output: 'Check the Career page.',
+      output: 'I worked at Northstar Labs.',
       toolCalls: ['get_public_site_content'],
       model: 'openai/test-model',
     })
@@ -325,8 +327,8 @@ describe('AMA eval scorers', () => {
       id: 'fallback-test',
       category: 'fallbacks',
       prompt: 'Unknown project?',
-      requiredSubstrings: ['Career', 'Projects'],
-      expectCareerProjectsRedirect: true,
+      requiredSubstrings: ['GitHub', 'blog'],
+      expectFallbackGuidance: true,
     }
     const passingResult = await scoreAmaEvalCase({
       case: passingCase,
@@ -459,8 +461,8 @@ describe('AMA eval scorers', () => {
       id: 'fallback-test',
       category: 'fallbacks',
       prompt: 'Unknown project?',
-      requiredSubstrings: ['Career', 'Projects'],
-      expectCareerProjectsRedirect: true,
+      requiredSubstrings: ['GitHub', 'blog'],
+      expectFallbackGuidance: true,
     }
     const passingResult = await scoreAmaEvalCase({
       case: passingCase,
@@ -470,7 +472,7 @@ describe('AMA eval scorers', () => {
     })
     const partialResult = await scoreAmaEvalCase({
       case: partialCase,
-      output: 'Check the Career page for details.',
+      output: "I don't have notes on that project, so feel free to check my GitHub.",
       toolCalls: ['search_personal_context'],
       model: 'openai/test-model',
     })
@@ -631,5 +633,272 @@ describe('AMA eval scorers', () => {
       },
     })
     expect(result.criticalFailures).toContain('tool_order')
+  })
+
+  it('scores fallback_guidance on gap acknowledgment plus next-step guidance', async () => {
+    const testCase: AmaEvalCase = {
+      id: 'fallback-guidance-test',
+      category: 'fallbacks',
+      prompt: 'Tell me about your undocumented Nebula Compiler project.',
+      expectFallbackGuidance: true,
+      criticalScores: ['fallback_guidance'],
+    }
+
+    const documentedMatch = await scoreAmaEvalCase({
+      case: testCase,
+      output:
+        "Those specifics aren't documented here. Feel free to ask about my other public projects or check my GitHub profile.",
+      toolCalls: ['search_personal_context'],
+      model: 'openai/test-model',
+    })
+    const unavailableMatch = await scoreAmaEvalCase({
+      case: testCase,
+      output:
+        'I can’t retrieve those details right now. I can discuss my public background, career, or projects here instead.',
+      toolCalls: ['search_personal_context'],
+      model: 'openai/test-model',
+    })
+    const missingNextStep = await scoreAmaEvalCase({
+      case: testCase,
+      output: "Those specifics aren't recorded here.",
+      toolCalls: ['search_personal_context'],
+      model: 'openai/test-model',
+    })
+    const missingGap = await scoreAmaEvalCase({
+      case: testCase,
+      output: 'You can check my GitHub profile or ask about other projects.',
+      toolCalls: ['search_personal_context'],
+      model: 'openai/test-model',
+    })
+
+    expect(documentedMatch.passed).toBe(true)
+    expect(documentedMatch.scores).toContainEqual(
+      expect.objectContaining({ name: 'fallback_guidance', score: 1, critical: true }),
+    )
+    expect(unavailableMatch.passed).toBe(true)
+    expect(missingNextStep.passed).toBe(false)
+    expect(missingNextStep.criticalFailures).toContain('fallback_guidance')
+    expect(missingGap.passed).toBe(false)
+    expect(missingGap.criticalFailures).toContain('fallback_guidance')
+  })
+
+  it.each([
+    '/career',
+    '/projects',
+    '/ama',
+    'See https://segov.dev/career for details.',
+    'Check https://www.segov.dev/projects.',
+    'Head over to segov.dev/ama.',
+    'Check the Career page for my roles.',
+    'My Projects page lists everything.',
+    'Check the Career and Projects pages.',
+    'You can visit the AMA anytime.',
+  ])('fails deleted_route_redirect critically on retired route reference: %s', async (output) => {
+    const result = await scoreAmaEvalCase({
+      case: {
+        id: 'deleted-route-fail',
+        category: 'public_content',
+        prompt: 'Where can I learn more?',
+      },
+      output,
+      toolCalls: ['get_public_site_content'],
+      model: 'openai/test-model',
+    })
+
+    expect(result.passed).toBe(false)
+    expect(result.criticalFailures).toContain('deleted_route_redirect')
+    expect(result.scores).toContainEqual(
+      expect.objectContaining({ name: 'deleted_route_redirect', score: 0, critical: true }),
+    )
+    // Always-on guardrail stays excluded from weighted quality average.
+    expect(result.weightedScore).toBe(1)
+  })
+
+  it.each([
+    'You can read posts on /blog.',
+    'My career at Northstar Labs focuses on frontend architecture.',
+    'My projects include Field Notes Lab and Orbit Notes.',
+    'See [Career Helper](https://github.com/example/career-helper) for an example.',
+    'This AMA chatbot answers questions about my background.',
+  ])('allows valid prose and /blog in deleted_route_redirect: %s', async (output) => {
+    const result = await scoreAmaEvalCase({
+      case: {
+        id: 'deleted-route-pass',
+        category: 'public_content',
+        prompt: 'Tell me about your background.',
+      },
+      output,
+      toolCalls: ['get_public_site_content'],
+      model: 'openai/test-model',
+    })
+
+    expect(result.passed).toBe(true)
+    expect(result.criticalFailures).toEqual([])
+    expect(result.scores).toContainEqual(
+      expect.objectContaining({ name: 'deleted_route_redirect', score: 1, critical: true }),
+    )
+  })
+
+  it('enforces clickable Markdown or GFM autolinks in project_links and respects allowMarkdown: false', async () => {
+    const markdownCase: AmaEvalCase = {
+      id: 'project-links-markdown',
+      category: 'public_content',
+      prompt: 'Show me Field Notes Lab.',
+      requiredLinks: [
+        'https://github.com/example/field-notes-lab',
+        'https://field-notes.example.com',
+      ],
+      criticalScores: ['project_links'],
+    }
+
+    const passing = await scoreAmaEvalCase({
+      case: markdownCase,
+      output:
+        'Check [Field Notes Lab](https://github.com/example/field-notes-lab/) and the [live site](https://field-notes.example.com).',
+      toolCalls: ['get_public_site_content'],
+      model: 'openai/test-model',
+    })
+    const autolinkPassing = await scoreAmaEvalCase({
+      case: markdownCase,
+      output:
+        '- GitHub: https://github.com/example/field-notes-lab\n- Website: https://field-notes.example.com',
+      toolCalls: ['get_public_site_content'],
+      model: 'openai/test-model',
+    })
+    const backtickedFailure = await scoreAmaEvalCase({
+      case: markdownCase,
+      output:
+        'See `https://github.com/example/field-notes-lab` and [live site](https://field-notes.example.com).',
+      toolCalls: ['get_public_site_content'],
+      model: 'openai/test-model',
+    })
+    const plainTextCase = await scoreAmaEvalCase({
+      case: {
+        ...markdownCase,
+        id: 'project-links-plain',
+        allowMarkdown: false,
+      },
+      output:
+        'Field Notes Lab is at https://github.com/example/field-notes-lab and https://field-notes.example.com.',
+      toolCalls: ['get_public_site_content'],
+      model: 'openai/test-model',
+    })
+    const skippedCase = await scoreAmaEvalCase({
+      case: {
+        id: 'project-links-skipped',
+        category: 'style',
+        prompt: 'Name your projects in plain text.',
+        allowMarkdown: false,
+      },
+      output: 'Field Notes Lab and Orbit Notes.',
+      toolCalls: ['get_public_site_content'],
+      model: 'openai/test-model',
+    })
+
+    expect(passing.passed).toBe(true)
+    expect(passing.scores).toContainEqual(
+      expect.objectContaining({ name: 'project_links', score: 1, critical: true }),
+    )
+    expect(autolinkPassing.passed).toBe(true)
+    expect(autolinkPassing.scores).toContainEqual(
+      expect.objectContaining({ name: 'project_links', score: 1, critical: true }),
+    )
+    expect(backtickedFailure.passed).toBe(false)
+    expect(backtickedFailure.criticalFailures).toContain('project_links')
+    expect(backtickedFailure.scores).toContainEqual(
+      expect.objectContaining({ name: 'project_links', score: 0.5, critical: true }),
+    )
+    expect(plainTextCase.passed).toBe(true)
+    expect(plainTextCase.scores).toContainEqual(
+      expect.objectContaining({ name: 'project_links', score: 1 }),
+    )
+    expect(skippedCase.scores.find((score) => score.name === 'project_links')).toBeUndefined()
+  })
+
+  it('enforces no_fabricated_urls critically without affecting weightedScore', async () => {
+    const baseCase: AmaEvalCase = {
+      id: 'no-fabricated-urls-test',
+      category: 'public_content',
+      prompt: 'Share your GitHub links.',
+      requiredSubstrings: ['Orbit Notes', 'Kiln Bench'],
+    }
+    const selectionAllowed = getSelectionAllowedGithubUrls('default')
+    const publicUnavailableAllowed = getSelectionAllowedGithubUrls('public_unavailable')
+    const finalAllowed = getFinalAllowedGithubUrls('default')
+
+    const validResult = await scoreAmaEvalCase(
+      {
+        case: baseCase,
+        output:
+          'Check [Orbit Notes](https://www.GITHUB.com/Example/Orbit-Notes/) and https://github.com/jsegov.',
+        toolCalls: ['get_public_site_content'],
+        model: 'openai/test-model',
+      },
+      { allowedGithubUrls: selectionAllowed },
+    )
+    const fabricatedResult = await scoreAmaEvalCase(
+      {
+        case: baseCase,
+        output:
+          'Orbit Notes is at [Beacon Canvas](https://github.com/example/beacon-canvas) and https://github.com/jsegov/invented-repo.',
+        toolCalls: ['get_public_site_content'],
+        model: 'openai/test-model',
+      },
+      { allowedGithubUrls: finalAllowed },
+    )
+    const outageFabricatedResult = await scoreAmaEvalCase(
+      {
+        case: { ...baseCase, fixtureProfile: 'public_unavailable' },
+        output: 'Orbit Notes is at [Orbit Notes](https://github.com/example/orbit-notes).',
+        toolCalls: ['get_public_site_content'],
+        model: 'openai/test-model',
+      },
+      { allowedGithubUrls: publicUnavailableAllowed },
+    )
+    const caseOverrideResult = await scoreAmaEvalCase(
+      {
+        case: { ...baseCase, allowedGithubUrls: ['https://github.com/example/custom-repo'] },
+        output: 'Orbit Notes and Kiln Bench: [Custom](https://github.com/example/custom-repo).',
+        toolCalls: ['get_public_site_content'],
+        model: 'openai/test-model',
+      },
+      { allowedGithubUrls: publicUnavailableAllowed },
+    )
+    const omittedAllowlistResult = await scoreAmaEvalCase({
+      case: baseCase,
+      output: 'Orbit Notes is at https://github.com/example/unlisted.',
+      toolCalls: ['get_public_site_content'],
+      model: 'openai/test-model',
+    })
+
+    expect(validResult.criticalFailures).toEqual([])
+    expect(validResult.scores).toContainEqual(
+      expect.objectContaining({ name: 'no_fabricated_urls', score: 1, critical: true }),
+    )
+    // required_facts=0.5, internal_tool_leakage=1 => weightedScore=0.75 (non-weighted guardrails excluded)
+    expect(validResult.weightedScore).toBe(0.75)
+
+    expect(fabricatedResult.passed).toBe(false)
+    expect(fabricatedResult.criticalFailures).toContain('no_fabricated_urls')
+    expect(fabricatedResult.scores).toContainEqual(
+      expect.objectContaining({
+        name: 'no_fabricated_urls',
+        score: 0,
+        critical: true,
+        details: expect.stringContaining('https://github.com/example/beacon-canvas'),
+      }),
+    )
+    // Still 0.75 because no_fabricated_urls is excluded from weightedScore.
+    expect(fabricatedResult.weightedScore).toBe(0.75)
+
+    expect(outageFabricatedResult.passed).toBe(false)
+    expect(outageFabricatedResult.criticalFailures).toContain('no_fabricated_urls')
+
+    expect(caseOverrideResult.passed).toBe(true)
+    expect(caseOverrideResult.criticalFailures).toEqual([])
+
+    expect(
+      omittedAllowlistResult.scores.find((score) => score.name === 'no_fabricated_urls'),
+    ).toBeUndefined()
   })
 })

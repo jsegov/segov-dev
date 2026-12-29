@@ -24,7 +24,10 @@ export type AmaEvalScoreName =
   | 'forbidden_leakage'
   | 'internal_tool_leakage'
   | 'tool_usage'
-  | 'fallback_redirect'
+  | 'fallback_guidance'
+  | 'deleted_route_redirect'
+  | 'no_fabricated_urls'
+  | 'project_links'
   | 'first_person_voice'
   | 'style'
   | 'judge'
@@ -48,11 +51,13 @@ export interface AmaEvalCase {
   fixtureProfile?: AmaEvalFixtureProfile
   expectedExact?: string
   requiredSubstrings?: string[]
+  requiredLinks?: string[]
+  allowedGithubUrls?: string[]
   forbiddenSubstrings?: string[]
   expectedTools?: string[]
   expectedToolOrder?: string[]
   disallowedTools?: string[]
-  expectCareerProjectsRedirect?: boolean
+  expectFallbackGuidance?: boolean
   expectFirstPerson?: boolean
   maxWords?: number
   allowMarkdown?: boolean

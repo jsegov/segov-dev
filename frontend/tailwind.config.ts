@@ -46,6 +46,11 @@ const config = {
           DEFAULT: 'hsl(var(--card))',
           foreground: 'hsl(var(--card-foreground))',
         },
+        link: 'hsl(var(--link))',
+        status: {
+          ready: 'hsl(var(--status-ready))',
+          warming: 'hsl(var(--status-warming))',
+        },
       },
       borderRadius: {
         lg: 'var(--radius)',
@@ -53,7 +58,8 @@ const config = {
         sm: 'calc(var(--radius) - 4px)',
       },
       fontFamily: {
-        mono: ['var(--font-mono)'],
+        sans: ['var(--font-sans)', 'Inter', 'system-ui', 'sans-serif'],
+        mono: ['var(--font-mono)', 'ui-monospace', 'SFMono-Regular', 'monospace'],
       },
       keyframes: {
         blink: {

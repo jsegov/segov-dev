@@ -68,7 +68,7 @@ const SHORT_TECHNICAL_TERMS = new Set([
 ])
 
 export const AMA_CONTEXT_UNAVAILABLE_MESSAGE =
-  'Additional AMA context is unavailable right now. For accurate details, please use the Career and Projects pages on this site.'
+  'Additional AMA context is unavailable right now. Please try again shortly, or ask about my public background here or check /blog or https://github.com/jsegov.'
 
 type AmaContextSource =
   | 'blob'

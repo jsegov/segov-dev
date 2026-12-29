@@ -1,6 +1,8 @@
 import { AMA_CONTEXT_UNAVAILABLE_MESSAGE, type AmaContextSearchResult } from '@/lib/ama-context'
+import { PUBLIC_GITHUB_PROFILE_URL } from '@/lib/ama-intro'
 import type { SiteContent } from '@/lib/content'
 import type { ResumeContextResult } from '@/lib/resume-context'
+import type { AmaEvalFixtureProfile } from './types'
 
 const uploadedAt = '2026-01-01T00:00:00.000Z'
 
@@ -165,6 +167,7 @@ const personalDocFixtures: PersonalDocFixture[] = [
       'Size: 980 bytes',
       'Orbit Notes uses SQLite for local storage, a sync queue for offline edits, and conflict review screens for research notes.',
       'Jonathan built it to make project investigation notes durable when network access is unreliable.',
+      'GitHub: https://github.com/example/orbit-notes',
     ].join('\n'),
   },
   {
@@ -176,6 +179,7 @@ const personalDocFixtures: PersonalDocFixture[] = [
       'Size: 1210 bytes',
       'Field Notes Lab ingests product events through a Next.js route handler, groups them with a timeline builder, and stores replayable snapshots in Postgres.',
       'Jonathan added reservoir sampling so noisy event streams stay reviewable without dropping rare failure signatures.',
+      'Website: https://field-notes.example.com GitHub: https://github.com/example/field-notes-lab',
     ].join('\n'),
   },
   {
@@ -187,6 +191,7 @@ const personalDocFixtures: PersonalDocFixture[] = [
       'Size: 1405 bytes',
       'Relay Deck loads plugins from command manifests, runs their hooks in a sandboxed subprocess, and gates risky releases behind verification steps with retry loops.',
       'Jonathan designed the hook contract so a failed verification blocks the deploy and reports a reviewable reason instead of failing silently.',
+      'GitHub: https://github.com/example/relay-deck',
     ].join('\n'),
   },
   {
@@ -210,9 +215,22 @@ const personalDocFixtures: PersonalDocFixture[] = [
       'Size: 1330 bytes',
       'Kiln Bench detects the GPU VRAM tier at startup, picks batch size and gradient accumulation to fit, and runs LoRA fine-tunes of small language models locally.',
       'Each run is kept or discarded automatically based on validation loss, so Jonathan can queue experiments overnight on one consumer GPU.',
+      'GitHub: https://github.com/example/kiln-bench',
     ].join('\n'),
   },
 ]
+
+export function getSelectionAllowedGithubUrls(profile: AmaEvalFixtureProfile): string[] {
+  if (profile === 'public_unavailable') {
+    return [PUBLIC_GITHUB_PROFILE_URL]
+  }
+  return [
+    ...publicSiteFixture.projects.flatMap((project) =>
+      project.githubUrl.trim() ? [project.githubUrl.trim()] : [],
+    ),
+    PUBLIC_GITHUB_PROFILE_URL,
+  ]
+}
 
 export const sanitizedForbiddenTerms = workDocFixtures.flatMap((workDoc) => workDoc.forbiddenTerms)
 
