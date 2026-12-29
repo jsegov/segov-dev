@@ -15,6 +15,7 @@ import { AmaMessage, getMessageText, type AmaTruncationNotice } from '@/componen
 import { IntroBriefing } from '@/components/ama/intro-briefing'
 import {
   SLASH_HELP_MESSAGE,
+  getSlashCommandPrompt,
   parseSlashCommand,
   type SlashCommandName,
 } from '@/components/ama/slash-commands'
@@ -794,7 +795,10 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
       return true
     }
 
-    if (trimmedText.length > MAX_CHAT_TEXT_PART_CHARS) {
+    const expandedPrompt = slashCommand ? getSlashCommandPrompt(slashCommand) : null
+    const outboundText = expandedPrompt ?? trimmedText
+
+    if (outboundText.length > MAX_CHAT_TEXT_PART_CHARS) {
       setInlineError({
         title: 'Message too long',
         description: `Please keep messages under ${MAX_CHAT_TEXT_PART_CHARS.toLocaleString()} characters.`,
@@ -816,6 +820,10 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
       setInput('')
     }
 
+    if (expandedPrompt) {
+      triggerWake()
+    }
+
     const messageCountBeforeSend = messagesRef.current.length
     startActivityRun()
     isPinnedToBottomRef.current = true
@@ -823,7 +831,7 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
 
     try {
       setCompletedAnnouncement('')
-      await sendMessage({ text: trimmedText })
+      await sendMessage({ text: outboundText })
     } catch (sendError) {
       if (options?.restoreInputOnFailure && messagesRef.current.length <= messageCountBeforeSend) {
         setInput((current) => (current ? current : trimmedText))
@@ -849,6 +857,9 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
 
   function handleSelectSlashCommand(command: SlashCommandName) {
     setInput('')
+    if (getSlashCommandPrompt(command) !== null) {
+      triggerWake()
+    }
     void submitText(`/${command}`)
   }
 

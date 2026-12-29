@@ -3,6 +3,7 @@ import type { CareerEntry, SiteContent } from '@/lib/content'
 export const PUBLIC_GITHUB_PROFILE_URL = 'https://github.com/jsegov'
 
 export interface AmaIntroStarter {
+  command: `/${string}`
   label: string
   description?: string
   prompt: string
@@ -27,24 +28,16 @@ const LEGACY_PAGE_POINTER_PATTERN =
 
 export const DEFAULT_AMA_STARTERS: AmaIntroStarter[] = [
   {
+    command: '/career',
     label: 'Career & experience',
-    description: 'Roles, technical leadership, and engineering focus',
+    description: 'Roles, technical leadership, and key skills',
     prompt: 'Walk me through your career history, roles, and key skills.',
   },
   {
+    command: '/projects',
     label: 'Projects & GitHub',
-    description: 'Portfolio work, open-source tooling, and links',
+    description: 'Portfolio work, open-source tooling, and GitHub links',
     prompt: 'What projects have you built? Include GitHub links.',
-  },
-  {
-    label: 'AI & systems work',
-    description: 'Agent runtimes, evaluation gates, and distillation',
-    prompt: 'What projects best show your AI and engineering work?',
-  },
-  {
-    label: 'How segov.dev works',
-    description: 'Next.js streaming, context tools, and fine-tuned serving',
-    prompt: 'How did you build segov.dev and this AMA chatbot?',
   },
 ]
 
@@ -55,7 +48,7 @@ export const FALLBACK_AMA_INTRO: AmaIntroData = {
   about: FALLBACK_ABOUT_DESCRIPTION,
   careerSummary: null,
   promptInvitation:
-    'Ask me anything about my career, projects (with links to GitHub), or how I built this site.',
+    'Run /career to see my career experience, /projects to browse my projects with GitHub links, or ask me anything below.',
   githubProfileUrl: PUBLIC_GITHUB_PROFILE_URL,
   starters: DEFAULT_AMA_STARTERS,
 }

@@ -68,6 +68,29 @@ function sliceRevealedParagraphs(tokenizedParagraphs: string[][], count: number)
   return visible
 }
 
+const INTRO_COMMAND_SPLIT_PATTERN = /(\/(?:career|projects)\b)/g
+
+function renderParagraphWithCommandChips(paragraph: string): React.ReactNode {
+  const parts = paragraph.split(INTRO_COMMAND_SPLIT_PATTERN)
+  if (parts.length === 1) {
+    return paragraph
+  }
+
+  return parts.map((part, partIndex) => {
+    if (part === '/career' || part === '/projects') {
+      return (
+        <code
+          key={partIndex}
+          className="rounded bg-muted px-1.5 py-0.5 font-mono text-[0.88em] text-foreground"
+        >
+          {part}
+        </code>
+      )
+    }
+    return <React.Fragment key={partIndex}>{part}</React.Fragment>
+  })
+}
+
 export function IntroBriefing({
   intro,
   skipSignal,
@@ -239,7 +262,7 @@ export function IntroBriefing({
           )}
         >
           {paragraphs.map((paragraph, index) => (
-            <p key={index}>{paragraph}</p>
+            <p key={index}>{renderParagraphWithCommandChips(paragraph)}</p>
           ))}
         </div>
 
@@ -253,7 +276,7 @@ export function IntroBriefing({
               const isLast = index === revealedParagraphs.length - 1
               return (
                 <p key={index}>
-                  {paragraph}
+                  {renderParagraphWithCommandChips(paragraph)}
                   {isLast && (
                     <span className="ml-0.5 inline-block align-baseline font-mono text-foreground/80 animate-blink motion-reduce:animate-none">
                       ▍
@@ -268,21 +291,27 @@ export function IntroBriefing({
 
       {!hasConversation && intro.starters.length > 0 && (
         <div className="space-y-2.5 pt-1" data-testid="starter-prompts">
-          <p className="font-mono text-xs text-muted-foreground">Try asking</p>
+          <p className="font-mono text-xs text-muted-foreground">Quick commands</p>
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             {intro.starters.map((starter) => (
               <button
-                key={starter.prompt}
+                key={starter.command}
                 type="button"
+                data-starter-command={starter.command}
                 data-starter-prompt={starter.prompt}
                 onClick={() => {
                   finishImmediately(true)
-                  onSelectPrompt(starter.prompt)
+                  onSelectPrompt(starter.command)
                 }}
                 className="group flex w-full items-start justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-3 text-left transition-colors hover:border-foreground/35 hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
-                <span className="min-w-0 space-y-0.5">
-                  <span className="block text-sm font-medium text-foreground">{starter.label}</span>
+                <span className="min-w-0 space-y-1">
+                  <span className="flex flex-wrap items-center gap-2">
+                    <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs font-medium text-foreground">
+                      {starter.command}
+                    </span>
+                    <span className="text-sm font-medium text-foreground">{starter.label}</span>
+                  </span>
                   {starter.description && (
                     <span className="block text-xs leading-snug text-muted-foreground">
                       {starter.description}

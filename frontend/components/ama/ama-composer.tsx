@@ -4,6 +4,7 @@ import React, { useEffect, useId, useMemo, useState } from 'react'
 import { ArrowUp, Square } from 'lucide-react'
 import {
   filterSlashCommands,
+  getSlashCommandPrompt,
   parseSlashCommand,
   type SlashCommandName,
 } from '@/components/ama/slash-commands'
@@ -96,10 +97,13 @@ export function AmaComposer({
 
   const trimmedLength = value.trim().length
   const parsedSlashCommand = parseSlashCommand(value)
+  const isPromptSlashCommand =
+    parsedSlashCommand !== null && getSlashCommandPrompt(parsedSlashCommand) !== null
   const isOverCharLimit = value.length > maxChars
   const showCharCounter = value.length >= CHAR_COUNTER_THRESHOLD
   const isSendDisabled =
-    trimmedLength === 0 || (parsedSlashCommand === null && (isOverCharLimit || isAtTurnLimit))
+    trimmedLength === 0 ||
+    ((parsedSlashCommand === null || isPromptSlashCommand) && (isOverCharLimit || isAtTurnLimit))
 
   const wakeIndicator = getWakeIndicator(wakeState)
 
@@ -167,6 +171,9 @@ export function AmaComposer({
   }
 
   function getCommandAvailabilityHint(command: SlashCommandName): string | null {
+    if (getSlashCommandPrompt(command) !== null && isAtTurnLimit) {
+      return 'turn limit'
+    }
     if (command === 'retry' && !canRetry) {
       return 'no prior turn'
     }
@@ -238,7 +245,7 @@ export function AmaComposer({
           placeholder={
             isAtTurnLimit
               ? 'Conversation limit reached — type /clear or start a new chat'
-              : 'Ask about my career, projects, or stack…'
+              : 'Ask anything, or run /career, /projects, /help…'
           }
           value={value}
           onFocus={onWakeIntent}
@@ -265,7 +272,7 @@ export function AmaComposer({
             </span>
 
             <span className="hidden truncate text-[11px] text-muted-foreground/75 sm:inline">
-              ↵ send · ⇧↵ newline · /help
+              ↵ send · ⇧↵ newline · / for commands
             </span>
 
             {showCharCounter && (

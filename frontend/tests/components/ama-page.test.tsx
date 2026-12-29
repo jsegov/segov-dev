@@ -725,15 +725,25 @@ describe('AmaWorkspace', () => {
     expect(container.querySelector('[data-message-role="assistant"]')).toBeNull()
   })
 
-  it('submits starter prompt cards through useChat sendMessage', () => {
+  it('submits /career and /projects quick command cards and typed slash commands through useChat sendMessage', () => {
     mockChatReturn({ messages: [] })
 
     render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
-    fireEvent.click(screen.getByRole('button', { name: /Career & experience/i }))
+    fireEvent.click(screen.getByRole('button', { name: /\/career/i }))
 
     expect(sendMessageMock).toHaveBeenCalledWith({
       text: 'Walk me through your career history, roles, and key skills.',
+    })
+
+    sendMessageMock.mockClear()
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    fireEvent.change(input, { target: { value: '/projects' } })
+    fireEvent.submit(input.closest('form')!)
+
+    expect(input).toHaveValue('')
+    expect(sendMessageMock).toHaveBeenCalledWith({
+      text: 'What projects have you built? Include GitHub links.',
     })
   })
 
@@ -751,6 +761,8 @@ describe('AmaWorkspace', () => {
     expect(setMessagesMock).not.toHaveBeenCalled()
     expect(window.localStorage.getItem(storageKey)).toBeNull()
     expect(screen.getByRole('region', { name: 'Conversation' })).toHaveTextContent('Commands:')
+    expect(screen.getByRole('region', { name: 'Conversation' })).toHaveTextContent('/career')
+    expect(screen.getByRole('region', { name: 'Conversation' })).toHaveTextContent('/projects')
     expect(screen.getByRole('region', { name: 'Conversation' })).toHaveTextContent('/clear')
     expect(screen.getByRole('status')).toHaveTextContent('Commands:')
 
@@ -791,12 +803,21 @@ describe('AmaWorkspace', () => {
     expect(setMessagesMock).toHaveBeenCalledWith([])
   })
 
-  it('passes bare English words through to sendMessage instead of intercepting as local commands', () => {
+  it('passes bare English words through to sendMessage instead of intercepting as slash commands', () => {
     mockChatReturn({ messages: [] })
     render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
     const input = screen.getByRole('textbox', { name: 'Ask a question' })
-    for (const bareWord of ['help', 'clear', 'reset', 'retry', 'again', 'stop']) {
+    for (const bareWord of [
+      'career',
+      'projects',
+      'help',
+      'clear',
+      'reset',
+      'retry',
+      'again',
+      'stop',
+    ]) {
       sendMessageMock.mockClear()
       fireEvent.change(input, { target: { value: bareWord } })
       fireEvent.submit(input.closest('form')!)
@@ -812,11 +833,20 @@ describe('AmaWorkspace', () => {
     fireEvent.change(input, { target: { value: '/' } })
 
     const listbox = screen.getByRole('listbox', { name: 'Slash commands' })
-    expect(within(listbox).getAllByRole('option')).toHaveLength(4)
+    expect(within(listbox).getAllByRole('option')).toHaveLength(6)
 
     fireEvent.keyDown(input, { key: 'Escape' })
     expect(screen.queryByRole('listbox', { name: 'Slash commands' })).not.toBeInTheDocument()
 
+    fireEvent.change(input, { target: { value: '/ca' } })
+    expect(screen.getByRole('listbox', { name: 'Slash commands' })).toBeInTheDocument()
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    expect(sendMessageMock).toHaveBeenCalledWith({
+      text: 'Walk me through your career history, roles, and key skills.',
+    })
+
+    sendMessageMock.mockClear()
     fireEvent.change(input, { target: { value: '/he' } })
     expect(screen.getByRole('listbox', { name: 'Slash commands' })).toBeInTheDocument()
     fireEvent.keyDown(input, { key: 'Enter' })

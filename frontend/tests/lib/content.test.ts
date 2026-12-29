@@ -156,16 +156,22 @@ describe('AMA intro contract and loader', () => {
     getEdgeConfigMock.mockResolvedValue(siteContentFixture)
   })
 
-  it('aligns default starters with the canonical career starter prompt and card descriptions', () => {
-    expect(DEFAULT_AMA_STARTERS).toHaveLength(4)
+  it('aligns default starters with /career and /projects slash commands and card descriptions', () => {
+    expect(DEFAULT_AMA_STARTERS).toHaveLength(2)
+    expect(DEFAULT_AMA_STARTERS.map((starter) => starter.command)).toEqual(['/career', '/projects'])
     expect(DEFAULT_AMA_STARTERS[0]?.prompt).toBe(
       'Walk me through your career history, roles, and key skills.',
+    )
+    expect(DEFAULT_AMA_STARTERS[1]?.prompt).toBe(
+      'What projects have you built? Include GitHub links.',
     )
     for (const starter of DEFAULT_AMA_STARTERS) {
       expect(starter.label.trim().length).toBeGreaterThan(0)
       expect(starter.description?.trim().length).toBeGreaterThan(0)
       expect(starter.prompt.trim().length).toBeGreaterThan(0)
     }
+    expect(FALLBACK_AMA_INTRO.promptInvitation).toContain('/career')
+    expect(FALLBACK_AMA_INTRO.promptInvitation).toContain('/projects')
     expect(PUBLIC_GITHUB_PROFILE_URL).toBe('https://github.com/jsegov')
   })
 

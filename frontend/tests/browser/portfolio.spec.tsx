@@ -128,11 +128,11 @@ test('renders SSR intro on / immediately under reduced motion', async ({ page })
   await expect(page.getByTestId('intro-live-layer')).toHaveCount(0)
   await expect(page.getByRole('heading', { level: 1, name: 'Jonathan Segovia' })).toBeVisible()
   await expect(intro).toContainText(
-    'Ask me anything about my career, projects (with links to GitHub), or how I built this site.',
+    'Run /career to see my career experience, /projects to browse my projects with GitHub links, or ask me anything below.',
   )
   await expect(
-    page.locator('[data-testid="starter-prompts"] button[data-starter-prompt]'),
-  ).toHaveCount(4)
+    page.locator('[data-testid="starter-prompts"] button[data-starter-command]'),
+  ).toHaveCount(2)
   await expect.poll(() => getChatFixtureCounts(page)).toEqual({ chatRequests: 0, wakeRequests: 0 })
 })
 
@@ -164,7 +164,7 @@ test('reveals intro in real time and skips immediately on typing or starter clic
   await page.reload({ waitUntil: 'domcontentloaded' })
   await expect(intro).toHaveAttribute('data-intro-state', 'animating')
   const firstStarter = page
-    .locator('[data-testid="starter-prompts"] button[data-starter-prompt]')
+    .locator('[data-testid="starter-prompts"] button[data-starter-command="/career"]')
     .first()
   const expectedPrompt = (await firstStarter.getAttribute('data-starter-prompt')) ?? ''
   expect(expectedPrompt).not.toBe('')
@@ -230,9 +230,11 @@ test('shows cold-start wake and multi-step agent activity phases before clearing
   await expect(wakeReadiness).toContainText('ready')
 })
 
-test('handles slash commands locally while sending bare words to /api/chat', async ({ page }) => {
+test('handles slash commands locally and expands /projects while sending bare words to /api/chat', async ({
+  page,
+}) => {
   await installChatFixture(page, {
-    responses: ['Bare help was answered by the assistant.'],
+    responses: ['Bare help was answered by the assistant.', 'Here are my projects on GitHub.'],
   })
   await page.goto('/')
 
@@ -243,6 +245,8 @@ test('handles slash commands locally while sending bare words to /api/chat', asy
   await input.fill('/help')
   await expect(palette).toBeVisible()
   await input.press('Enter')
+  await expect(transcript.locator('[data-local-entry="true"]')).toContainText('/career')
+  await expect(transcript.locator('[data-local-entry="true"]')).toContainText('/projects')
   await expect(transcript.locator('[data-local-entry="true"]')).toContainText(
     '/help - show this help',
   )
@@ -255,6 +259,13 @@ test('handles slash commands locally while sending bare words to /api/chat', asy
   await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeVisible()
   await expect.poll(() => getChatFixtureCounts(page)).toMatchObject({ chatRequests: 1 })
 
+  await input.fill('/projects')
+  await expect(palette).toBeVisible()
+  await input.press('Enter')
+  await expect(transcript).toContainText('What projects have you built? Include GitHub links.')
+  await expect(transcript).toContainText('Here are my projects on GitHub.')
+  await expect.poll(() => getChatFixtureCounts(page)).toMatchObject({ chatRequests: 2 })
+
   await input.fill('/clear')
   await expect(palette).toBeVisible()
   await input.press('Enter')
@@ -263,7 +274,7 @@ test('handles slash commands locally while sending bare words to /api/chat', asy
   await expect(transcript.locator('[data-message-role="assistant"]')).toHaveCount(0)
   await expect(transcript.getByTestId('starter-prompts')).toBeVisible()
   await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), storageKey)).toBeNull()
-  await expect.poll(() => getChatFixtureCounts(page)).toMatchObject({ chatRequests: 1 })
+  await expect.poll(() => getChatFixtureCounts(page)).toMatchObject({ chatRequests: 2 })
 })
 
 test('renders inline GitHub repo pills for markdown links', async ({ page }) => {
