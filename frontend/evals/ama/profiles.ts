@@ -2,7 +2,7 @@ import { getAmaCallSettings, type AmaAgentCallSettings } from '@/lib/ama-agent'
 import type { AmaModelConfig } from '@/lib/ama-model-config'
 import type { AmaEvalPartition, AmaEvalProfile } from './types'
 
-export const DEFAULT_AMA_EVAL_MAX_OUTPUT_TOKENS = 2400
+const DEFAULT_AMA_EVAL_MAX_OUTPUT_TOKENS = 2400
 
 export function parsePositiveIntegerEnv(
   value: string | undefined,

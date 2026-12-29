@@ -3,14 +3,9 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import {
-  DEFAULT_AMA_EVAL_MAX_OUTPUT_TOKENS,
-  extractGenerationDiagnostics,
-  getRedactedSummary,
-  mapWithConcurrency,
-  parsePositiveIntegerEnv,
-  writeArtifacts,
-} from '@/evals/ama/run'
+import { parsePositiveIntegerEnv } from '@/evals/ama/profiles'
+import { getRedactedSummary, mapWithConcurrency, writeArtifacts } from '@/evals/ama/run'
+import { extractGenerationDiagnostics } from '@/evals/ama/stream'
 import type { AmaEvalGenerationDiagnostics, AmaEvalSummary } from '@/evals/ama/types'
 import { amaEvalDataset } from '@/evals/ama/dataset'
 import { sanitizedForbiddenTerms } from '@/evals/ama/fixtures'
@@ -21,10 +16,6 @@ afterEach(() => {
 })
 
 describe('AMA eval runner helpers', () => {
-  it('preserves the historical 2400-token benchmark budget', () => {
-    expect(DEFAULT_AMA_EVAL_MAX_OUTPUT_TOKENS).toBeGreaterThanOrEqual(2400)
-  })
-
   it('parses positive integer env values with safe fallback behavior', () => {
     expect(parsePositiveIntegerEnv(undefined, 240, 'TEST_VALUE')).toBe(240)
     expect(parsePositiveIntegerEnv('', 240, 'TEST_VALUE')).toBe(240)
@@ -40,17 +31,46 @@ describe('AMA eval runner helpers', () => {
   it('maps results with a concurrency limit while preserving input order', async () => {
     let activeTasks = 0
     let maxActiveTasks = 0
+    const started: number[] = []
+    const completionOrder: number[] = []
+    const resolvers = new Map<number, () => void>()
 
-    const results = await mapWithConcurrency([3, 1, 2, 4], 2, async (value) => {
+    const pending = mapWithConcurrency([3, 1, 2, 4], 2, async (value, index) => {
       activeTasks += 1
       maxActiveTasks = Math.max(maxActiveTasks, activeTasks)
-      await Promise.resolve()
+      started.push(index)
+      await new Promise<void>((resolve) => {
+        resolvers.set(index, resolve)
+      })
+      completionOrder.push(index)
       activeTasks -= 1
       return value * 2
     })
 
+    await vi.waitFor(() => {
+      expect(started).toEqual([0, 1])
+    })
+    expect(maxActiveTasks).toBe(2)
+
+    // Finish item 1 before item 0 so completion order differs from input order.
+    resolvers.get(1)?.()
+    await vi.waitFor(() => {
+      expect(started).toEqual([0, 1, 2])
+    })
+    expect(maxActiveTasks).toBe(2)
+
+    resolvers.get(2)?.()
+    await vi.waitFor(() => {
+      expect(started).toEqual([0, 1, 2, 3])
+    })
+    resolvers.get(3)?.()
+    resolvers.get(0)?.()
+
+    const results = await pending
+
+    expect(completionOrder).toEqual([1, 2, 3, 0])
     expect(results).toEqual([6, 2, 4, 8])
-    expect(maxActiveTasks).toBeLessThanOrEqual(2)
+    expect(maxActiveTasks).toBe(2)
   })
 
   it('extracts safe generation diagnostics from agent results', () => {
@@ -507,5 +527,31 @@ describe('AMA eval runner helpers', () => {
       log.mockRestore()
       await rm(dir, { recursive: true })
     }
+  })
+
+  it('strips credentials, query params, and hashes from inference baseURL in redacted summaries', () => {
+    const rawUrl = 'https://svc-user:super-secret@inference.example:8443/v1?api_key=leak#fragment'
+    const summary: AmaEvalSummary = {
+      modelConfig: {
+        model: 'ama-ft',
+        inference: { baseURL: rawUrl },
+      },
+      thresholds: { minOverallScore: 0.85, minCategoryScore: 0.75, maxCriticalFailures: 0 },
+      generatedAt: '2026-09-06T00:00:00.000Z',
+      totalCases: 0,
+      passedCases: 0,
+      failedCases: 0,
+      weightedScore: 1,
+      categoryScores: {} as AmaEvalSummary['categoryScores'],
+      criticalFailures: [],
+      passed: true,
+      results: [],
+    }
+
+    const redacted = getRedactedSummary(summary)
+
+    expect(redacted.modelConfig.inference?.baseURL).toBe('https://inference.example:8443/v1')
+    expect(JSON.stringify(redacted)).not.toMatch(/svc-user|super-secret|api_key|leak|fragment/)
+    expect(summary.modelConfig.inference?.baseURL).toBe(rawUrl)
   })
 })

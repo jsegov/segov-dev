@@ -31,8 +31,6 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-    env:
-      AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -77,10 +75,24 @@ jobs:
           path: ${{ runner.temp }}/segov-dev-playwright
           if-no-files-found: ignore
 
+      - name: Check AMA eval credentials
+        id: check-eval-creds
+        env:
+          AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}
+          AMA_INFERENCE_BASE_URL: ${{ secrets.AMA_INFERENCE_BASE_URL || vars.AMA_INFERENCE_BASE_URL }}
+          AMA_DEPLOYMENT_MODEL: ${{ vars.AMA_DEPLOYMENT_MODEL }}
+        run: |
+          if [ -n "$AI_GATEWAY_API_KEY" ] || { [ -n "$AMA_INFERENCE_BASE_URL" ] && [ -n "$AMA_DEPLOYMENT_MODEL" ]; }; then
+            echo "can_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "can_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: AMA live evals
         id: ama-evals
-        if: ${{ env.AI_GATEWAY_API_KEY != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        if: ${{ steps.check-eval-creds.outputs.can_run == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         env:
+          AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}
           AMA_EVAL_PROFILE: production
           AMA_CHAT_MODEL: ${{ vars.AMA_CHAT_MODEL }}
           AMA_CHAT_PROVIDERS: ${{ vars.AMA_CHAT_PROVIDERS }}
@@ -93,8 +105,8 @@ jobs:
         run: pnpm --filter frontend eval:ama:ci
 
       - name: Skip AMA live evals
-        if: ${{ env.AI_GATEWAY_API_KEY == '' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) }}
-        run: echo "Skipping AMA live evals because AI Gateway credentials are unavailable for this run."
+        if: ${{ steps.check-eval-creds.outputs.can_run != 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) }}
+        run: echo "Skipping AMA live evals because eval credentials are unavailable for this run."
 
       - name: Upload AMA eval results
         if: ${{ always() && steps.ama-evals.outcome != 'skipped' }}

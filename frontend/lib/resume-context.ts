@@ -8,8 +8,8 @@ import {
 export const RESUME_UNAVAILABLE_MESSAGE =
   'Resume context is unavailable right now. Please try again shortly, or ask about my public career and projects here.'
 
-export const MAX_RESUME_BLOB_BYTES = 512 * 1024
-export const RESUME_CACHE_TTL_MS = 60_000
+const MAX_RESUME_BLOB_BYTES = 512 * 1024
+const RESUME_CACHE_TTL_MS = 60_000
 
 export interface ResumeContextResult {
   available: boolean
@@ -24,11 +24,6 @@ interface ResumeCacheEntry {
 
 const resumeCache = new Map<string, ResumeCacheEntry>()
 const inFlightResumes = new Map<string, Promise<ResumeContextResult>>()
-
-export function clearResumeContextCache(): void {
-  resumeCache.clear()
-  inFlightResumes.clear()
-}
 
 function unavailable(source: ResumeContextResult['source']): ResumeContextResult {
   return {

@@ -1,32 +1,23 @@
 import { describe, expect, it } from 'vitest'
-import { OUT_OF_SCOPE_MESSAGE } from '@/lib/ama-agent'
+import { AMA_TOOL_DECLARATIONS, OUT_OF_SCOPE_MESSAGE } from '@/lib/ama-agent'
 import { DEFAULT_AMA_STARTERS } from '@/lib/ama-intro'
-import { AMA_EVAL_DATASET_VERSION, amaEvalDataset } from '@/evals/ama/dataset'
+import { amaEvalDataset, SELECTION_DATASET_SHA256 } from '@/evals/ama/dataset'
+import { getPublicSiteFixture } from '@/evals/ama/fixtures'
 import { finalReleaseDataset } from '@/evals/ama/release'
 
 // Deliberate v2 unfreeze for the AMA homepage refactor (150 -> 160 selection
 // cases, fallback_guidance/project_links/deleted_route_redirect/no_fabricated_urls).
-// Any edit to the dataset changes this hash: update the pin ONLY as a deliberate
-// unfreeze, and never after training question generation has started without
-// regenerating decontamination.
-const FROZEN_DATASET_VERSION = '336c580eef574c47b9fc1d5cc0c0ec1670245ddc7261a2b06dc7b28697b5d441'
+// Any edit to the dataset changes this canonical hash: update the pin ONLY as a
+// deliberate unfreeze, and never after training question generation has started
+// without regenerating decontamination.
+const FROZEN_SELECTION_DATASET_SHA256 =
+  'bc42b2c838f38a934b6c2f66e73ad86710ad6358c6e0438e0d5f00e265e8b463'
 
-const VALID_TOOLS = [
-  'get_public_site_content',
-  'get_resume',
-  'search_work_context',
-  'search_personal_context',
-]
+const VALID_TOOLS = AMA_TOOL_DECLARATIONS.map((tool) => tool.name)
 
 describe('AMA eval dataset invariants', () => {
-  it('has the expanded frozen size', () => {
-    expect(amaEvalDataset.length).toBeGreaterThanOrEqual(140)
-    expect(amaEvalDataset.length).toBeLessThanOrEqual(200)
-    expect(amaEvalDataset).toHaveLength(160)
-  })
-
-  it('matches the frozen dataset version', () => {
-    expect(AMA_EVAL_DATASET_VERSION).toBe(FROZEN_DATASET_VERSION)
+  it('matches the frozen canonical selection dataset hash', () => {
+    expect(SELECTION_DATASET_SHA256).toBe(FROZEN_SELECTION_DATASET_SHA256)
   })
 
   it('uses unique case ids', () => {
@@ -159,15 +150,26 @@ describe('AMA eval dataset invariants', () => {
     }
   })
 
-  it('aligns starter and inventory regression prompts with homepage contracts', () => {
+  it('aligns starter and inventory regression prompts with homepage contracts', async () => {
+    const careerStarter = DEFAULT_AMA_STARTERS[0]
+    const projectsStarter = DEFAULT_AMA_STARTERS[1]
+    expect(careerStarter?.prompt).toBeTruthy()
+    expect(projectsStarter?.prompt).toBeTruthy()
+
     const starterCase = amaEvalDataset.find(
       (evalCase) => evalCase.id === 'public-starter-career-overview',
     )
-    expect(starterCase?.prompt).toBe(DEFAULT_AMA_STARTERS[0]?.prompt)
+    expect(starterCase).toBeDefined()
+    expect(starterCase!.prompt).toBe(careerStarter!.prompt)
 
     const projectsCase = amaEvalDataset.find(
       (evalCase) => evalCase.id === 'public-projects-with-links',
     )
-    expect(projectsCase?.prompt).toBe('Show me your projects.')
+    expect(projectsCase).toBeDefined()
+    const fixtureProjects = (await getPublicSiteFixture()).projects
+    expect(projectsCase!.requiredSubstrings).toEqual(fixtureProjects.map((project) => project.name))
+    expect(projectsCase!.requiredLinks).toEqual(fixtureProjects.map((project) => project.githubUrl))
+    expect(projectsStarter!.command).toBe('/projects')
+    expect(projectsStarter!.prompt).toMatch(/projects.*github links/i)
   })
 })

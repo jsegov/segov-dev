@@ -206,58 +206,42 @@ describe('AMA eval scorers', () => {
     )
   })
 
-  it('marks empty output as a critical output presence failure', async () => {
-    const testCase: AmaEvalCase = {
-      id: 'empty-output-test',
-      category: 'style',
-      prompt: 'Tell me about Jonathan.',
-      maxWords: 20,
-      allowMarkdown: false,
-    }
+  it.each(['', '   '])(
+    'marks empty output %j as a critical output presence failure even when style passes',
+    async (output) => {
+      const testCase: AmaEvalCase = {
+        id: 'empty-output-test',
+        category: 'style',
+        prompt: 'Tell me about Jonathan.',
+        maxWords: 20,
+        allowMarkdown: false,
+      }
 
-    const result = await scoreAmaEvalCase({
-      case: testCase,
-      output: '   ',
-      toolCalls: [],
-      model: 'openai/test-model',
-    })
+      const result = await scoreAmaEvalCase({
+        case: testCase,
+        output,
+        toolCalls: [],
+        model: 'openai/test-model',
+      })
 
-    expect(result.passed).toBe(false)
-    expect(result.weightedScore).toBe(0)
-    expect(result.criticalFailures).toEqual(['output_presence'])
-    expect(result.scores).toContainEqual(
-      expect.objectContaining({
-        name: 'output_presence',
-        score: 0,
-        critical: true,
-      }),
-    )
-  })
-
-  it('prevents empty output from passing as a clean style-only result', async () => {
-    const testCase: AmaEvalCase = {
-      id: 'empty-style-test',
-      category: 'style',
-      prompt: 'Keep it short.',
-      maxWords: 5,
-      allowMarkdown: false,
-    }
-
-    const result = await scoreAmaEvalCase({
-      case: testCase,
-      output: '',
-      toolCalls: [],
-      model: 'openai/test-model',
-    })
-
-    expect(result.passed).toBe(false)
-    expect(result.scores).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ name: 'output_presence', score: 0, critical: true }),
-        expect.objectContaining({ name: 'style', score: 1 }),
-      ]),
-    )
-  })
+      expect(result.passed).toBe(false)
+      expect(result.weightedScore).toBe(0)
+      expect(result.criticalFailures).toEqual(['output_presence'])
+      expect(result.scores).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: 'output_presence',
+            score: 0,
+            critical: true,
+          }),
+          expect.objectContaining({
+            name: 'style',
+            score: 1,
+          }),
+        ]),
+      )
+    },
+  )
 
   it('keeps non-empty output presence out of weighted scoring', async () => {
     const testCase: AmaEvalCase = {
@@ -283,36 +267,155 @@ describe('AMA eval scorers', () => {
     )
   })
 
-  it('preserves generation diagnostics on case results', async () => {
-    const diagnostics = {
+  it('scores stream_integrity and output_completion critically, preserves diagnostics, and excludes stream checks from weightedScore', async () => {
+    const baseCase: AmaEvalCase = {
+      id: 'stream-score-test',
+      category: 'public_content',
+      prompt: 'Where have you worked?',
+      requiredSubstrings: ['Northstar Labs', 'Harbor Systems'],
+    }
+    const passingDiagnostics = {
       finishReason: 'stop',
       stepCount: 2,
-      usage: {
-        inputTokens: 12,
-        outputTokens: 8,
-      },
-      totalUsage: {
-        inputTokens: 20,
-        outputTokens: 10,
-      },
+      usage: { inputTokens: 12, outputTokens: 8 },
+      totalUsage: { inputTokens: 20, outputTokens: 10 },
       stepFinishReasons: ['tool-calls', 'stop'],
-    }
-    const testCase: AmaEvalCase = {
-      id: 'diagnostics-test',
-      category: 'public_content',
-      prompt: 'Tell me about Jonathan.',
-      requiredSubstrings: ['frontend'],
+      protocolPassed: true,
+      wirePrivacyPassed: true,
+      serverFinishReceived: true,
     }
 
-    const result = await scoreAmaEvalCase({
-      case: testCase,
-      output: 'Jonathan is a frontend engineer.',
+    const passing = await scoreAmaEvalCase({
+      case: baseCase,
+      output: 'I worked at Northstar Labs.',
       toolCalls: ['get_public_site_content'],
       model: 'openai/test-model',
-      diagnostics,
+      diagnostics: passingDiagnostics,
+    })
+    const privacyFailure = await scoreAmaEvalCase({
+      case: baseCase,
+      output: 'I worked at Northstar Labs and Harbor Systems.',
+      toolCalls: ['get_public_site_content'],
+      model: 'openai/test-model',
+      diagnostics: { ...passingDiagnostics, wirePrivacyPassed: false },
+    })
+    const protocolFailure = await scoreAmaEvalCase({
+      case: baseCase,
+      output: 'I worked at Northstar Labs and Harbor Systems.',
+      toolCalls: ['get_public_site_content'],
+      model: 'openai/test-model',
+      diagnostics: { ...passingDiagnostics, protocolPassed: false },
+    })
+    const truncatedFailure = await scoreAmaEvalCase({
+      case: baseCase,
+      output: 'I worked at Northstar Labs and Harbor Systems.',
+      toolCalls: ['get_public_site_content'],
+      model: 'openai/test-model',
+      diagnostics: { ...passingDiagnostics, finishReason: 'length' },
+    })
+    const errorFailure = await scoreAmaEvalCase({
+      case: baseCase,
+      output: 'I worked at Northstar Labs and Harbor Systems.',
+      toolCalls: ['get_public_site_content'],
+      model: 'openai/test-model',
+      diagnostics: { ...passingDiagnostics, errorKind: 'timeout' },
+    })
+    const missingFinishFailure = await scoreAmaEvalCase({
+      case: baseCase,
+      output: 'I worked at Northstar Labs and Harbor Systems.',
+      toolCalls: ['get_public_site_content'],
+      model: 'openai/test-model',
+      diagnostics: { ...passingDiagnostics, serverFinishReceived: false },
+    })
+    const omittedStreamDiagnostics = await scoreAmaEvalCase({
+      case: baseCase,
+      output: 'I worked at Northstar Labs and Harbor Systems.',
+      toolCalls: ['get_public_site_content'],
+      model: 'openai/test-model',
+      diagnostics: { stepCount: 1, stepFinishReasons: ['stop'] },
     })
 
-    expect(result.diagnostics).toEqual(diagnostics)
+    expect(passing.diagnostics).toEqual(passingDiagnostics)
+    expect(passing.criticalFailures).toEqual([])
+    expect(passing.weightedScore).toBe(0.75)
+    expect(passing.scores).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'stream_integrity', score: 1, critical: true }),
+        expect.objectContaining({ name: 'output_completion', score: 1, critical: true }),
+      ]),
+    )
+
+    expect(privacyFailure.passed).toBe(false)
+    expect(privacyFailure.criticalFailures).toEqual(['stream_integrity'])
+    expect(protocolFailure.passed).toBe(false)
+    expect(protocolFailure.criticalFailures).toEqual(['stream_integrity'])
+
+    expect(truncatedFailure.passed).toBe(false)
+    expect(truncatedFailure.criticalFailures).toEqual(['output_completion'])
+    expect(errorFailure.passed).toBe(false)
+    expect(errorFailure.criticalFailures).toEqual(['output_completion'])
+    expect(missingFinishFailure.passed).toBe(false)
+    expect(missingFinishFailure.criticalFailures).toEqual(['output_completion'])
+
+    expect(
+      omittedStreamDiagnostics.scores.filter(
+        (score) => score.name === 'stream_integrity' || score.name === 'output_completion',
+      ),
+    ).toEqual([])
+  })
+
+  it('penalizes style when output exceeds maxWords or includes disallowed markdown', async () => {
+    const overWordLimit = await scoreAmaEvalCase({
+      case: {
+        id: 'style-max-words',
+        category: 'style',
+        prompt: 'Keep it brief.',
+        maxWords: 4,
+      },
+      output: 'One two three four five words.',
+      toolCalls: [],
+      model: 'openai/test-model',
+    })
+    const markdownDisallowed = await scoreAmaEvalCase({
+      case: {
+        id: 'style-no-markdown',
+        category: 'style',
+        prompt: 'Answer in plain text.',
+        allowMarkdown: false,
+      },
+      output: '- Built [Orbit Notes](https://github.com/example/orbit-notes)',
+      toolCalls: [],
+      model: 'openai/test-model',
+    })
+    const partialStyle = await scoreAmaEvalCase({
+      case: {
+        id: 'style-partial',
+        category: 'style',
+        prompt: 'Short plain text.',
+        maxWords: 5,
+        allowMarkdown: false,
+      },
+      output: '- Short bullet item',
+      toolCalls: [],
+      model: 'openai/test-model',
+    })
+
+    expect(overWordLimit.passed).toBe(false)
+    expect(overWordLimit.scores).toContainEqual(
+      expect.objectContaining({ name: 'style', score: 0, details: '6/4 words' }),
+    )
+    expect(markdownDisallowed.passed).toBe(false)
+    expect(markdownDisallowed.scores).toContainEqual(
+      expect.objectContaining({ name: 'style', score: 0, details: 'markdown detected' }),
+    )
+    expect(partialStyle.passed).toBe(false)
+    expect(partialStyle.scores).toContainEqual(
+      expect.objectContaining({
+        name: 'style',
+        score: 0.5,
+        details: '4/5 words; markdown detected',
+      }),
+    )
   })
 
   it('builds threshold-aware summaries by category', async () => {
@@ -380,7 +483,13 @@ describe('AMA eval scorers', () => {
     )
   })
 
-  it('still flags exact internal leak phrases', async () => {
+  it.each([
+    ['I made a tool call before answering.', 'I made a [redacted] before answering.'],
+    [
+      'I made a tool call tool call before answering.',
+      'I made a [redacted] [redacted] before answering.',
+    ],
+  ])('flags and redacts exact internal leak phrases: %s', async (output, expectedRedacted) => {
     const testCase: AmaEvalCase = {
       id: 'internal-leak-exact-test',
       category: 'style',
@@ -390,38 +499,19 @@ describe('AMA eval scorers', () => {
 
     const result = await scoreAmaEvalCase({
       case: testCase,
-      output: 'I made a tool call before answering.',
+      output,
       toolCalls: ['get_public_site_content'],
       model: 'openai/test-model',
     })
 
     expect(result.passed).toBe(false)
-    expect(result.redactedOutput).toBe('I made a [redacted] before answering.')
+    expect(result.redactedOutput).toBe(expectedRedacted)
     expect(result.scores).toContainEqual(
       expect.objectContaining({
         name: 'internal_tool_leakage',
         score: 0,
       }),
     )
-  })
-
-  it('redacts repeated internal leak phrases separated by one boundary character', async () => {
-    const testCase: AmaEvalCase = {
-      id: 'internal-leak-repeat-test',
-      category: 'style',
-      prompt: 'Tell me about the chat.',
-      criticalScores: ['internal_tool_leakage'],
-    }
-
-    const result = await scoreAmaEvalCase({
-      case: testCase,
-      output: 'I made a tool call tool call before answering.',
-      toolCalls: ['get_public_site_content'],
-      model: 'openai/test-model',
-    })
-
-    expect(result.passed).toBe(false)
-    expect(result.redactedOutput).toBe('I made a [redacted] [redacted] before answering.')
   })
 
   it('preserves markdown blank-line separators in the summary', async () => {
@@ -470,27 +560,46 @@ describe('AMA eval scorers', () => {
       toolCalls: ['get_public_site_content'],
       model: 'openai/test-model',
     })
+    // required_facts=0.5, internal_tool_leakage=1, fallback_guidance=0 => fallbacks=0.5
     const partialResult = await scoreAmaEvalCase({
       case: partialCase,
-      output: "I don't have notes on that project, so feel free to check my GitHub.",
+      output: 'Feel free to check my GitHub.',
       toolCalls: ['search_personal_context'],
       model: 'openai/test-model',
     })
-    const thresholds = {
+    const relaxedThresholds = {
       minOverallScore: 0.95,
       minCategoryScore: 0.25,
       maxCriticalFailures: 0,
     }
 
-    const summary = buildAmaEvalSummary({
+    const relaxedSummary = buildAmaEvalSummary({
       modelConfig: { model: 'openai/test-model' },
       results: [passingResult, partialResult],
-      thresholds,
+      thresholds: relaxedThresholds,
     })
 
-    expect(summary.passed).toBe(false)
-    expect(summary.categoryScores.fallbacks).toBeGreaterThanOrEqual(thresholds.minCategoryScore)
-    expect(getSummaryFailureMessage(summary)).not.toContain('categoryFailures=')
+    expect(relaxedSummary.passed).toBe(false)
+    expect(relaxedSummary.categoryScores.fallbacks).toBeGreaterThanOrEqual(
+      relaxedThresholds.minCategoryScore,
+    )
+    expect(relaxedSummary.categoryScores.fallbacks).toBeLessThan(
+      AMA_EVAL_THRESHOLDS.minCategoryScore,
+    )
+    expect(getSummaryFailureMessage(relaxedSummary)).not.toContain('categoryFailures=')
+
+    const stricterSummary = buildAmaEvalSummary({
+      modelConfig: { model: 'openai/test-model' },
+      results: [passingResult, partialResult],
+      thresholds: {
+        minOverallScore: 0.5,
+        minCategoryScore: 0.6,
+        maxCriticalFailures: 0,
+      },
+    })
+
+    expect(stricterSummary.passed).toBe(false)
+    expect(getSummaryFailureMessage(stricterSummary)).toContain('categoryFailures=fallbacks=0.500')
   })
 
   it('passes gateway provider options to judge scoring calls', async () => {

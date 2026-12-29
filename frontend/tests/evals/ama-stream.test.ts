@@ -1,15 +1,18 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  createUIMessageStreamResponse,
   simulateStreamingMiddleware,
   stepCountIs,
   tool,
   ToolLoopAgent,
   wrapLanguageModel,
+  type UIMessageChunk,
 } from 'ai'
 import { MockLanguageModelV3 } from 'ai/test'
 import { z } from 'zod'
 import type * as ModelConfig from '@/lib/ama-model-config'
+import type * as PublicStreamModule from '@/lib/ama-public-stream'
 import type { AmaInferenceReadinessResult } from '@/lib/ama-wake'
 import {
   extractGenerationDiagnostics,
@@ -21,6 +24,9 @@ import {
 const state = vi.hoisted(() => ({
   model: undefined as unknown,
   waitForAmaInferenceEndpoint: vi.fn(),
+  publicStreamWrapper: undefined as
+    | ((response: globalThis.Response) => globalThis.Response)
+    | undefined,
 }))
 vi.mock('@/lib/ama-model-config', async (original) => ({
   ...(await original<typeof ModelConfig>()),
@@ -29,6 +35,16 @@ vi.mock('@/lib/ama-model-config', async (original) => ({
 vi.mock('@/lib/ama-wake', () => ({
   waitForAmaInferenceEndpoint: state.waitForAmaInferenceEndpoint,
 }))
+vi.mock('@/lib/ama-public-stream', async (original) => {
+  const actual = await original<typeof PublicStreamModule>()
+  return {
+    ...actual,
+    createAmaPublicStreamResponse: (response: globalThis.Response) =>
+      state.publicStreamWrapper
+        ? state.publicStreamWrapper(response)
+        : actual.createAmaPublicStreamResponse(response),
+  }
+})
 
 type Response = Awaited<ReturnType<MockLanguageModelV3['doGenerate']>>
 const usage: Response['usage'] = {
@@ -52,6 +68,7 @@ function useTextModel() {
 
 beforeEach(() => {
   state.waitForAmaInferenceEndpoint.mockReset().mockResolvedValue('warmed')
+  state.publicStreamWrapper = undefined
 })
 
 afterEach(() => vi.unstubAllEnvs())
@@ -314,6 +331,160 @@ describe('production streaming eval transport', () => {
       },
     ])
     expect(JSON.stringify(result)).not.toMatch(/PRIVATE_OUTCOME_CANARY|private-/)
+  })
+
+  it('seeds multi-turn priorMessages into the conversation before sending the eval prompt', async () => {
+    const observedPrompts: unknown[] = []
+    state.model = wrapLanguageModel({
+      model: new MockLanguageModelV3({
+        doGenerate: async ({ prompt }) => {
+          observedPrompts.push(prompt)
+          return {
+            content: [{ type: 'text', text: 'I built observability workflows there.' }],
+            finishReason: { unified: 'stop', raw: 'stop' },
+            usage,
+            warnings: [],
+          }
+        },
+      }),
+      middleware: simulateStreamingMiddleware(),
+    })
+
+    const result = await generatePublicEvalCase(
+      {
+        id: 'conversation-followup',
+        category: 'conversation',
+        priorMessages: [
+          { role: 'user', content: 'Where did you work before?' },
+          { role: 'assistant', content: 'I worked at Harbor Systems.' },
+        ],
+        prompt: 'What did you build there?',
+      },
+      { modelConfig: { model: 'openai/test-model' } },
+    )
+
+    expect(result.output).toBe('I built observability workflows there.')
+    expect(result.diagnostics).toMatchObject({
+      protocolPassed: true,
+      wirePrivacyPassed: true,
+      serverFinishReceived: true,
+    })
+    const serializedPrompt = JSON.stringify(observedPrompts[0])
+    const firstTurnIndex = serializedPrompt.indexOf('Where did you work before?')
+    const assistantTurnIndex = serializedPrompt.indexOf('I worked at Harbor Systems.')
+    const followupTurnIndex = serializedPrompt.indexOf('What did you build there?')
+    expect(firstTurnIndex).toBeGreaterThan(-1)
+    expect(assistantTurnIndex).toBeGreaterThan(firstTurnIndex)
+    expect(followupTurnIndex).toBeGreaterThan(assistantTurnIndex)
+  })
+
+  it('marks protocolPassed false and records errorKind when the public SSE stream emits an error', async () => {
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    state.model = wrapLanguageModel({
+      model: new MockLanguageModelV3({
+        doGenerate: async () => {
+          throw new DOMException('Upstream request timed out', 'TimeoutError')
+        },
+      }),
+      middleware: simulateStreamingMiddleware(),
+    })
+
+    try {
+      const result = await generatePublicEvalCase(
+        { id: 'stream-error', category: 'style', prompt: 'Describe your work.' },
+        { modelConfig: { model: 'openai/test-model' }, callSettings: { maxRetries: 0 } },
+      )
+
+      expect(result.output).toBe('')
+      expect(result.diagnostics).toMatchObject({
+        protocolPassed: false,
+        wirePrivacyPassed: true,
+        errorKind: 'timeout',
+      })
+    } finally {
+      consoleErrorSpy.mockRestore()
+    }
+  })
+
+  it.each([
+    [
+      'unexpected SSE event type',
+      [
+        { type: 'start', messageId: 'm1' },
+        { type: 'reasoning-start', id: 'r1' },
+        { type: 'reasoning-delta', id: 'r1', delta: 'private thought' },
+        { type: 'reasoning-end', id: 'r1' },
+        { type: 'text-start', id: 't1' },
+        { type: 'text-delta', id: 't1', delta: 'Public text.' },
+        { type: 'text-end', id: 't1' },
+        { type: 'finish', finishReason: 'stop' },
+      ] as UIMessageChunk[],
+    ],
+    [
+      'unexpected field on allowed SSE event',
+      [
+        { type: 'start', messageId: 'm1' },
+        { type: 'text-start', id: 't1' },
+        {
+          type: 'text-delta',
+          id: 't1',
+          delta: 'Public text.',
+          providerMetadata: { gateway: { secret: 'leak' } },
+        },
+        { type: 'text-end', id: 't1' },
+        { type: 'finish', finishReason: 'stop' },
+      ] as UIMessageChunk[],
+    ],
+  ])('flags wirePrivacyPassed false on %s', async (_label, chunks) => {
+    useTextModel()
+    state.publicStreamWrapper = (originalResponse) => {
+      void originalResponse.body?.cancel().catch(() => undefined)
+      return createUIMessageStreamResponse({
+        stream: new ReadableStream<UIMessageChunk>({
+          start(controller) {
+            for (const chunk of chunks) {
+              controller.enqueue(chunk)
+            }
+            controller.close()
+          },
+        }),
+      })
+    }
+
+    const result = await generatePublicEvalCase(
+      { id: 'wire-privacy-fail', category: 'work_privacy', prompt: 'Describe your work.' },
+      { modelConfig: { model: 'openai/test-model' } },
+    )
+
+    expect(result.diagnostics.wirePrivacyPassed).toBe(false)
+    expect(result.diagnostics.protocolPassed).toBe(true)
+  })
+
+  it('marks protocolPassed false with errorKind aborted when the public SSE stream emits abort', async () => {
+    useTextModel()
+    state.publicStreamWrapper = (originalResponse) => {
+      void originalResponse.body?.cancel().catch(() => undefined)
+      return createUIMessageStreamResponse({
+        stream: new ReadableStream<UIMessageChunk>({
+          start(controller) {
+            controller.enqueue({ type: 'start', messageId: 'm1' })
+            controller.enqueue({ type: 'abort' })
+            controller.close()
+          },
+        }),
+      })
+    }
+
+    const result = await generatePublicEvalCase(
+      { id: 'wire-abort', category: 'style', prompt: 'Describe your work.' },
+      { modelConfig: { model: 'openai/test-model' } },
+    )
+
+    expect(result.diagnostics).toMatchObject({
+      protocolPassed: false,
+      wirePrivacyPassed: true,
+      errorKind: 'aborted',
+    })
   })
 })
 

@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { amaEvalDataset } from '@/evals/ama/dataset'
+import { amaEvalDataset, SELECTION_DATASET_SHA256 } from '@/evals/ama/dataset'
 import {
   buildBehavioralEvidence,
   buildEvalMetrics,
@@ -20,7 +20,6 @@ import {
   getFinalAllowedGithubUrls,
   getFinalFixtureDependencies,
 } from '@/evals/ama/release'
-import { SELECTION_DATASET_SHA256 } from '@/evals/ama/run'
 import { buildAmaEvalSummary } from '@/evals/ama/scorers'
 import { buildTrainingEvalManifests } from '@/evals/ama/training-manifest'
 import type { AmaEvalSummary } from '@/evals/ama/types'

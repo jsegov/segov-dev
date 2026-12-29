@@ -129,7 +129,7 @@ export const AMA_TOOL_DECLARATIONS = [
   },
 ] as const
 
-export function validateAmaMaxOutputTokens(value: unknown, setting: string): number {
+function validateAmaMaxOutputTokens(value: unknown, setting: string): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
     throw new AmaModelConfigurationError(`${setting} must be a positive integer.`)
   }
@@ -146,7 +146,7 @@ const DEFAULT_AMA_CALL_SETTINGS: AmaAgentCallSettings = {
   ),
 }
 
-export function parseAmaMaxOutputTokens(value: string | undefined): number {
+function parseAmaMaxOutputTokens(value: string | undefined): number {
   const trimmed = value?.trim()
   if (!trimmed) {
     return DEFAULT_AMA_CALL_SETTINGS.maxOutputTokens!

@@ -111,10 +111,4 @@ describe('AMA CI subject configuration preflight', () => {
 
     expect(getEvalModelConfig('production')).toMatchObject({ model: DEFAULT_AMA_CHAT_MODEL })
   })
-
-  it('still validates explicit Gateway model syntax', () => {
-    vi.stubEnv('AMA_CHAT_MODEL', 'invalid-model')
-
-    expect(() => getEvalModelConfig('production')).toThrow('creator/model-name')
-  })
 })

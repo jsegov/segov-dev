@@ -2,14 +2,13 @@ import { readFileSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { amaEvalDataset } from './dataset'
+import { amaEvalDataset, SELECTION_DATASET_SHA256 } from './dataset'
 import { sha256 } from './hashes'
 import {
   assertFrozenFinalSuite,
   FINAL_RELEASE_DATASET_SHA256,
   finalReleaseDataset,
 } from './release'
-import { SELECTION_DATASET_SHA256 } from './run'
 
 function evalFileUrl(relativePath: string): URL {
   if (import.meta.url.startsWith('file:')) {
