@@ -1069,5 +1069,3 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
     </div>
   )
 }
-
-export default AmaWorkspace

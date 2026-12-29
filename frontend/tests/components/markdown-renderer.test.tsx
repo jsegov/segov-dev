@@ -1,10 +1,13 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { cleanup, render, screen } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MarkdownRenderer } from '@/components/markdown-renderer'
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
 
 describe('blog Markdown rendering', () => {
   it('renders labeled and unlabeled fences in a single block wrapper and preserves inline code', () => {
@@ -34,13 +37,41 @@ describe('blog Markdown rendering', () => {
     expect(container.querySelectorAll('p')).toHaveLength(1)
   })
 
-  it('preserves fragment and relative links while blocking unsafe protocols', () => {
+  it('routes internal and external links safely while blocking unsafe link and image URLs', () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     render(
-      <MarkdownRenderer content={'[Jump](#heading) [Relative](./post) [Bad](javascript:alert)'} />,
+      <MarkdownRenderer
+        content={[
+          '[Jump](#heading)',
+          '[Relative](./post)',
+          '[External](https://example.com)',
+          '[Bad](javascript:alert)',
+          '[ProtoRel](//evil.example.com)',
+          '![ProtoImg](//evil.example.com/img.png)',
+          '![BadImg](javascript:alert(1))',
+        ].join(' ')}
+      />,
     )
-    expect(screen.getByRole('link', { name: 'Jump' })).toHaveAttribute('href', '#heading')
-    expect(screen.getByRole('link', { name: 'Jump' })).not.toHaveAttribute('target')
-    expect(screen.getByRole('link', { name: 'Relative' })).toHaveAttribute('href', './post')
+
+    const jumpLink = screen.getByRole('link', { name: 'Jump' })
+    expect(jumpLink).toHaveAttribute('href', '#heading')
+    expect(jumpLink).not.toHaveAttribute('target')
+
+    const relativeLink = screen.getByRole('link', { name: 'Relative' })
+    expect(relativeLink).toHaveAttribute('href', './post')
+    expect(relativeLink).not.toHaveAttribute('target')
+
+    const externalLink = screen.getByRole('link', { name: 'External' })
+    expect(externalLink).toHaveAttribute('href', 'https://example.com')
+    expect(externalLink).toHaveAttribute('target', '_blank')
+    expect(externalLink).toHaveAttribute('rel', 'noopener noreferrer')
+
     expect(screen.queryByRole('link', { name: 'Bad' })).not.toBeInTheDocument()
+    expect(screen.getByText('Bad').closest('a')).toBeNull()
+    expect(screen.queryByRole('link', { name: 'ProtoRel' })).not.toBeInTheDocument()
+    expect(screen.getByText('ProtoRel').closest('a')).toBeNull()
+
+    expect(screen.queryByRole('img', { name: 'ProtoImg' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('img', { name: 'BadImg' })).not.toBeInTheDocument()
   })
 })

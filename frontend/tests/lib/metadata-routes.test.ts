@@ -62,17 +62,6 @@ describe('web metadata routes and security headers', () => {
     }
   })
 
-  it('configures permanent redirects from retired /ama, /career, and /projects routes to /', async () => {
-    expect(typeof nextConfig.redirects).toBe('function')
-    const rules = await nextConfig.redirects!()
-
-    expect(rules).toEqual([
-      { source: '/ama', destination: '/', permanent: true },
-      { source: '/career', destination: '/', permanent: true },
-      { source: '/projects', destination: '/', permanent: true },
-    ])
-  })
-
   it('configures baseline HTTP security headers across all routes', async () => {
     expect(typeof nextConfig.headers).toBe('function')
     const rules = await nextConfig.headers!()

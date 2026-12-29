@@ -9,7 +9,6 @@ export interface ChatFixtureOptions {
   finishDelayMs?: number
   manualFinish?: boolean
   wakeStatus?: WakeFixtureStatus
-  wakeDelayMs?: number
   stepCount?: number
   stepDelayMs?: number
   manualSteps?: boolean
@@ -67,7 +66,6 @@ export async function installChatFixture(page: Page, options: ChatFixtureOptions
       finishDelayMs,
       manualFinish,
       wakeStatus,
-      wakeDelayMs,
       stepCount,
       stepDelayMs,
       manualSteps,
@@ -77,23 +75,6 @@ export async function installChatFixture(page: Page, options: ChatFixtureOptions
       const counts: ChatFixtureCounts = { chatRequests: 0, wakeRequests: 0 }
       fixtureWindow.__amaFixtureCounts = counts
       let requestCount = 0
-
-      const waitWithAbort = (delayMs: number, signal?: AbortSignal) =>
-        new Promise<void>((resolve, reject) => {
-          if (signal?.aborted) {
-            reject(new DOMException('The request was aborted', 'AbortError'))
-            return
-          }
-          const onAbort = () => {
-            clearTimeout(timer)
-            reject(new DOMException('The request was aborted', 'AbortError'))
-          }
-          const timer = setTimeout(() => {
-            signal?.removeEventListener('abort', onAbort)
-            resolve()
-          }, delayMs)
-          signal?.addEventListener('abort', onAbort, { once: true })
-        })
 
       const waitForPreResponseGate = (signal?: AbortSignal) =>
         new Promise<void>((resolve, reject) => {
@@ -126,9 +107,6 @@ export async function installChatFixture(page: Page, options: ChatFixtureOptions
 
         if (url.pathname === '/api/chat/wake') {
           counts.wakeRequests += 1
-          if (wakeDelayMs > 0) {
-            await waitWithAbort(wakeDelayMs, signal)
-          }
           return Response.json(
             { status: wakeStatus },
             { status: 200, headers: { 'Cache-Control': 'no-store' } },
@@ -292,12 +270,11 @@ export async function installChatFixture(page: Page, options: ChatFixtureOptions
     },
     {
       responses: options.responses ?? ['A complete answer about engineering.'],
-      finishDelayMs: options.finishDelayMs ?? 250,
+      finishDelayMs: options.finishDelayMs ?? 10,
       manualFinish: options.manualFinish ?? false,
       wakeStatus: options.wakeStatus ?? 'warmed',
-      wakeDelayMs: options.wakeDelayMs ?? 0,
       stepCount: options.stepCount ?? 1,
-      stepDelayMs: options.stepDelayMs ?? 40,
+      stepDelayMs: options.stepDelayMs ?? 0,
       manualSteps: options.manualSteps ?? false,
     },
   )

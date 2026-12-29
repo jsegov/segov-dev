@@ -72,3 +72,14 @@ See `frontend/.env.example` for copyable placeholders:
 - `BLOB_READ_WRITE_TOKEN`
 - `BLOB_BLOG_PREFIX`
 - `BLOB_RESUME_PATH`
+
+## Test-Ownership Rules
+
+1. **Never derive expected values from the subject**: Do not import internal thresholds, cache TTLs, byte limits, or storage keys (`TOAST_REMOVE_DELAY`, `INTRO_SEEN_STORAGE_KEY`, blob size/TTL constants, `DEFAULT_AMA_EVAL_MAX_OUTPUT_TOKENS`) or read DOM attributes (`data-starter-prompt`) as expected test values, and never compare one helper's output against another helper under test. Assert independent contract literals directly.
+2. **No exports, DI parameters, or branches added solely for tests**: Keep internal helpers, cache resetters, storage keys, and `fetch` calls private; use `vi.spyOn(globalThis, 'fetch')` and `vi.resetModules()` with `vi.hoisted(...)` mocks instead of adding test-only `fetchImpl`, `env`, `enabled`, `initialDelayMs`, or unused `options` parameters.
+3. **Mount the real component and transport for stream regressions**: Never test a local stub component that copies production `useChat` options. Mount real `<AmaWorkspace>` with real `useChat`/`DefaultChatTransport` and fake `globalThis.fetch`, proving observable coalescing, HTTP/SSE error sanitization, and wire telemetry instead of asserting mocked `useChat` arguments or casting private transport internals.
+4. **Verify negative controls actually exercise the guarded branch**:
+   - Never pass multi-fault payloads that short-circuit on an earlier check (e.g., `messages: []` failing message parsing before trigger validation); provide valid sibling fields so only the asserted guard fails.
+   - When testing sanitization wrappers behind library defaults (e.g., `MarkdownRenderer`'s `sanitizeUrl` behind `react-markdown`'s `defaultUrlTransform`), include inputs that bypass the library default (such as protocol-relative `//evil.example.com`) so deleting the custom guard fails the test.
+   - Assert every clause promised by the test name (keyboard navigation keys, `invocationCallOrder`, DOM alert/storage removal, and threshold-crossing arithmetic).
+5. **Avoid mocked unit duplicates of unconditional Playwright specs**: `.github/workflows/frontend-ci.yml` runs both Vitest and Playwright unconditionally in the same CI job. Keep static 0-branch pages (`app/not-found.tsx`), HTTP `308` redirects, and real-browser abort, storage-failure, and multi-step activity-strip flows owned by `frontend/tests/browser/portfolio.spec.tsx`; keep Vitest focused on fast edge-case matrices, offline Blob/Edge Config outages, XSS/Markdown security rules, timer/migration logic, and real-`useChat` stream regressions.

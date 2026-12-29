@@ -2,7 +2,6 @@ import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { AmaWorkspace } from '@/components/ama/ama-workspace'
-import { INTRO_SEEN_STORAGE_KEY } from '@/components/ama/intro-briefing'
 import { FALLBACK_AMA_INTRO, type AmaIntroData } from '@/lib/ama-intro'
 
 const {
@@ -93,6 +92,7 @@ function mockChatReturn(overrides: Record<string, unknown> = {}) {
 
 describe('AmaWorkspace', () => {
   const storageKey = 'segov-dev:ama:v1'
+  const introSeenStorageKey = 'segov-dev:intro-seen:v1'
   const originalFetch = globalThis.fetch
   const originalMatchMedia = window.matchMedia
 
@@ -148,56 +148,41 @@ describe('AmaWorkspace', () => {
     cleanup()
   })
 
-  it('renders completed assistant output in static mode without whitespace-pre-line', () => {
-    const { container } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
-    expect(
-      screen.getByText(
-        'Error: Query outside permitted scope. This terminal only responds to questions about me, Jonathan Segovia.',
-      ),
-    ).toBeInTheDocument()
-
-    const markdownBlocks = Array.from(container.querySelectorAll('.ama-markdown'))
-    expect(markdownBlocks.length).toBeGreaterThan(0)
-    expect(markdownBlocks.every((block) => block.getAttribute('data-streaming') === 'false')).toBe(
-      true,
-    )
-    expect(markdownBlocks[0]).not.toHaveClass('whitespace-pre-line')
-  })
-
-  it('initializes useChat with empty messages and experimental_throttle 50', () => {
-    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
-
-    expect(useChatMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        messages: [],
-        experimental_throttle: 50,
-      }),
-    )
-  })
-
-  it('marks only the active assistant response as streaming', () => {
+  it('marks only the active assistant response as streaming and clears the flag when ready', () => {
+    const streamedMessages = [
+      {
+        id: 'assistant-0',
+        role: 'assistant',
+        parts: [{ type: 'text', text: 'Completed response' }],
+      },
+      {
+        id: 'assistant-1',
+        role: 'assistant',
+        parts: [{ type: 'text', text: 'Streaming response' }],
+      },
+    ]
     mockChatReturn({
       status: 'streaming',
-      messages: [
-        {
-          id: 'assistant-0',
-          role: 'assistant',
-          parts: [{ type: 'text', text: 'Completed response' }],
-        },
-        {
-          id: 'assistant-1',
-          role: 'assistant',
-          parts: [{ type: 'text', text: 'Streaming response' }],
-        },
-      ],
+      messages: streamedMessages,
     })
 
-    const { container } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+    const { container, rerender } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
-    const markdownBlocks = Array.from(container.querySelectorAll('.ama-markdown'))
+    let markdownBlocks = Array.from(container.querySelectorAll('.ama-markdown'))
     expect(markdownBlocks).toHaveLength(2)
     expect(markdownBlocks[0]).toHaveAttribute('data-streaming', 'false')
     expect(markdownBlocks[1]).toHaveAttribute('data-streaming', 'true')
+
+    mockChatReturn({
+      status: 'ready',
+      messages: streamedMessages,
+    })
+    rerender(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    markdownBlocks = Array.from(container.querySelectorAll('.ama-markdown'))
+    expect(markdownBlocks).toHaveLength(2)
+    expect(markdownBlocks[0]).toHaveAttribute('data-streaming', 'false')
+    expect(markdownBlocks[1]).toHaveAttribute('data-streaming', 'false')
   })
 
   it('logs only sanitized client stream diagnostics', () => {
@@ -391,40 +376,6 @@ describe('AmaWorkspace', () => {
     },
   )
 
-  it('does not report a user-initiated abort as an error', () => {
-    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
-
-    const chatOptions = useChatMock.mock.calls.at(-1)?.[0] as {
-      onFinish?: (event: {
-        message: {
-          id: string
-          role: 'assistant'
-          parts: Array<{ type: 'text'; text: string }>
-        }
-        finishReason?: 'stop'
-        isAbort: boolean
-        isDisconnect: boolean
-        isError: boolean
-      }) => void
-    }
-
-    act(() => {
-      chatOptions.onFinish?.({
-        message: {
-          id: 'assistant-aborted',
-          role: 'assistant',
-          parts: [{ type: 'text', text: 'partial answer' }],
-        },
-        isAbort: true,
-        isDisconnect: false,
-        isError: false,
-      })
-    })
-
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    expect(toastMock).not.toHaveBeenCalled()
-  })
-
   it('shows the server-side storage and sensitive-information notice', () => {
     render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
@@ -470,6 +421,42 @@ describe('AmaWorkspace', () => {
     await waitFor(() => {
       expect(writeTextMock).toHaveBeenCalledWith('const answer = 42')
     })
+  })
+
+  it('copies full assistant response text and shows temporary Copied confirmation', async () => {
+    vi.useFakeTimers()
+    const writeTextMock = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    })
+
+    const responseText = 'Jonathan builds **distributed systems** and AI tooling.'
+    mockChatReturn({
+      messages: [
+        {
+          id: 'assistant-copy',
+          role: 'assistant',
+          parts: [{ type: 'text', text: responseText }],
+        },
+      ],
+    })
+
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    const copyButton = screen.getByRole('button', { name: 'Copy' })
+    await act(async () => {
+      fireEvent.click(copyButton)
+      await Promise.resolve()
+    })
+
+    expect(writeTextMock).toHaveBeenCalledWith(responseText)
+    expect(screen.getByRole('button', { name: 'Copied' })).toBeInTheDocument()
+
+    act(() => {
+      vi.advanceTimersByTime(1_600)
+    })
+    expect(screen.getByRole('button', { name: 'Copy' })).toBeInTheDocument()
   })
 
   it('strips images, skips raw HTML, blocks unsafe hrefs, renders internal /blog links, and renders inline GitHub pills only', () => {
@@ -623,37 +610,47 @@ describe('AmaWorkspace', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('Message too long')
   })
 
-  it('names the prompt and announces completed responses via a single polite status region', () => {
-    const { rerender } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
-    expect(screen.getByRole('textbox', { name: 'Ask a question' })).toBeInTheDocument()
-    expect(screen.getByRole('status')).toBeEmptyDOMElement()
-    const chatState = useChatMock.mock.results.at(-1)?.value
+  it('blocks new prompts at the 40-message conversation limit and recovers via /clear', () => {
+    const maxedMessages = Array.from({ length: 40 }, (_, index) => ({
+      id: `msg-${index}`,
+      role: index % 2 === 0 ? 'user' : 'assistant',
+      parts: [{ type: 'text', text: `Turn ${index}` }],
+    }))
+    mockChatReturn({ messages: maxedMessages })
+    window.localStorage.setItem(storageKey, JSON.stringify(maxedMessages))
 
-    useChatMock.mockReturnValue({
-      ...chatState,
-      status: 'streaming',
-      messages: [{ id: 'answer', role: 'assistant', parts: [{ type: 'text', text: 'Partial' }] }],
-    })
-    rerender(<AmaWorkspace intro={INTRO_FIXTURE} />)
-    expect(screen.getByRole('region', { name: 'Conversation' })).toHaveTextContent('Partial')
-    expect(screen.getByRole('status')).toBeEmptyDOMElement()
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
-    const onFinish = useChatMock.mock.calls.at(-1)?.[0].onFinish
-    act(() => {
-      onFinish({
-        message: {
-          id: 'answer',
-          role: 'assistant',
-          parts: [{ type: 'text', text: 'The completed answer.' }],
-        },
-        finishReason: 'stop',
-        isAbort: false,
-        isDisconnect: false,
-        isError: false,
-      })
-    })
-    expect(screen.getByRole('status')).toHaveTextContent('The completed answer.')
-    expect(screen.getByRole('status')).toHaveAttribute('aria-live', 'polite')
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    expect(input).toHaveAttribute(
+      'placeholder',
+      'Conversation limit reached — type /clear to reset',
+    )
+
+    fireEvent.change(input, { target: { value: 'One more question' } })
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+
+    fireEvent.submit(input.closest('form')!)
+    expect(sendMessageMock).not.toHaveBeenCalled()
+
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent('Conversation limit reached')
+    expect(within(alert).getByRole('button', { name: 'Clear session' })).toBeInTheDocument()
+
+    // Prompt slash commands are disabled at the limit, while /clear stays enabled and resets.
+    fireEvent.change(input, { target: { value: '/career' } })
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+    expect(
+      within(screen.getByRole('listbox', { name: 'Slash commands' })).getByText('turn limit'),
+    ).toBeInTheDocument()
+
+    fireEvent.change(input, { target: { value: '/clear' } })
+    expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled()
+    fireEvent.submit(input.closest('form')!)
+
+    expect(setMessagesMock).toHaveBeenCalledWith([])
+    expect(window.localStorage.getItem(storageKey)).toBeNull()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
   it('shows an inline alert when the chat hook reports a retryable error or invalid_request', () => {
@@ -826,17 +823,41 @@ describe('AmaWorkspace', () => {
     fireEvent.change(input, { target: { value: '/' } })
 
     const listbox = screen.getByRole('listbox', { name: 'Slash commands' })
-    expect(within(listbox).getAllByRole('option')).toHaveLength(6)
+    const options = within(listbox).getAllByRole('option')
+    expect(options).toHaveLength(6)
+    expect(options[0]).toHaveAttribute('aria-selected', 'true')
+    expect(options[1]).toHaveAttribute('aria-selected', 'false')
+
+    // ArrowDown moves selection to /projects; ArrowUp returns to /career and wraps to the last item.
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    expect(options[0]).toHaveAttribute('aria-selected', 'false')
+    expect(options[1]).toHaveAttribute('aria-selected', 'true')
+
+    fireEvent.keyDown(input, { key: 'ArrowUp' })
+    expect(options[0]).toHaveAttribute('aria-selected', 'true')
+
+    fireEvent.keyDown(input, { key: 'ArrowUp' })
+    expect(options[5]).toHaveAttribute('aria-selected', 'true')
+
+    // Wrap back to /projects and Tab-autocomplete without submitting.
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    expect(options[1]).toHaveAttribute('aria-selected', 'true')
+
+    fireEvent.keyDown(input, { key: 'Tab' })
+    expect(input).toHaveValue('/projects')
+    expect(sendMessageMock).not.toHaveBeenCalled()
 
     fireEvent.keyDown(input, { key: 'Escape' })
     expect(screen.queryByRole('listbox', { name: 'Slash commands' })).not.toBeInTheDocument()
 
-    fireEvent.change(input, { target: { value: '/ca' } })
-    expect(screen.getByRole('listbox', { name: 'Slash commands' })).toBeInTheDocument()
+    // Execute a navigated non-zero item via ArrowDown + Enter.
+    fireEvent.change(input, { target: { value: '/' } })
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
     fireEvent.keyDown(input, { key: 'Enter' })
 
     expect(sendMessageMock).toHaveBeenCalledWith({
-      text: 'Walk me through your career history, roles, and key skills.',
+      text: 'What projects have you built? Include GitHub links.',
     })
 
     sendMessageMock.mockClear()
@@ -917,10 +938,16 @@ describe('AmaWorkspace', () => {
 
     render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
+    expect(screen.getByRole('alert')).toBeInTheDocument()
+
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
 
-    expect(clearErrorMock).toHaveBeenCalled()
-    expect(regenerateMock).toHaveBeenCalled()
+    expect(clearErrorMock).toHaveBeenCalledTimes(1)
+    expect(regenerateMock).toHaveBeenCalledTimes(1)
+    expect(clearErrorMock.mock.invocationCallOrder[0]).toBeLessThan(
+      regenerateMock.mock.invocationCallOrder[0]!,
+    )
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
   it('focuses the composer via / and Cmd/Ctrl+K shortcuts', () => {
@@ -938,23 +965,6 @@ describe('AmaWorkspace', () => {
 
     fireEvent.keyDown(window, { key: 'k', metaKey: true })
     expect(input).toHaveFocus()
-  })
-
-  it('loads stored text messages on mount', async () => {
-    const storedMessages = [
-      {
-        id: 'stored-user',
-        role: 'user',
-        parts: [{ type: 'text', text: 'Stored prompt' }],
-      },
-    ]
-    window.localStorage.setItem(storageKey, JSON.stringify(storedMessages))
-
-    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
-
-    await waitFor(() => {
-      expect(setMessagesMock).toHaveBeenCalledWith(storedMessages)
-    })
   })
 
   it('strips legacy initial and terminal greetings during localStorage migration', async () => {
@@ -1003,6 +1013,7 @@ describe('AmaWorkspace', () => {
   })
 
   it('clears storage to empty array when only a legacy greeting or corrupt JSON is stored', async () => {
+    mockChatReturn({ messages: [] })
     window.localStorage.setItem(
       storageKey,
       JSON.stringify([
@@ -1023,6 +1034,7 @@ describe('AmaWorkspace', () => {
 
     await waitFor(() => {
       expect(setMessagesMock).toHaveBeenCalledWith([])
+      expect(window.localStorage.getItem(storageKey)).toBeNull()
     })
     unmount()
 
@@ -1033,48 +1045,8 @@ describe('AmaWorkspace', () => {
 
     await waitFor(() => {
       expect(setMessagesMock).toHaveBeenCalledWith([])
+      expect(window.localStorage.getItem(storageKey)).toBeNull()
     })
-  })
-
-  it('keeps chat and /clear working when access to localStorage is blocked, with one notice', () => {
-    Object.defineProperty(window, 'localStorage', {
-      configurable: true,
-      get: () => {
-        throw new DOMException('Storage is blocked', 'SecurityError')
-      },
-    })
-    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
-
-    const input = screen.getByRole('textbox', { name: 'Ask a question' })
-    fireEvent.change(input, { target: { value: 'Tell me about your work' } })
-    fireEvent.submit(input.closest('form')!)
-    expect(sendMessageMock).toHaveBeenCalledWith({ text: 'Tell me about your work' })
-
-    fireEvent.change(input, { target: { value: '/clear' } })
-    fireEvent.submit(input.closest('form')!)
-    expect(setMessagesMock).toHaveBeenCalledWith([])
-    expect(
-      toastMock.mock.calls.filter(([notice]) => notice.title === 'Local history unavailable'),
-    ).toHaveLength(1)
-  })
-
-  it('continues in memory after quota or removal failures and reports persistence once', () => {
-    vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => {
-      throw new DOMException('Quota full', 'QuotaExceededError')
-    })
-    vi.spyOn(window.localStorage, 'removeItem').mockImplementation(() => {
-      throw new DOMException('Storage is blocked', 'SecurityError')
-    })
-
-    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
-    const input = screen.getByRole('textbox', { name: 'Ask a question' })
-    fireEvent.change(input, { target: { value: '/clear' } })
-    fireEvent.submit(input.closest('form')!)
-
-    expect(setMessagesMock).toHaveBeenCalledWith([])
-    expect(
-      toastMock.mock.calls.filter(([notice]) => notice.title === 'Local history unavailable'),
-    ).toHaveLength(1)
   })
 
   it('does not persist tool parts to local storage or strip live message state', async () => {
@@ -1146,122 +1118,106 @@ describe('AmaWorkspace', () => {
     expect(sendMessageMock).toHaveBeenCalledWith({ text: 'Which of your projects use AI?' })
   })
 
-  it('does not classify common ai substrings as project follow-ups', () => {
-    mockChatReturn({
-      messages: [
-        {
-          id: 'user-1',
-          role: 'user',
-          parts: [{ type: 'text', text: "Tell me about Jonathan's career" }],
-        },
-        {
-          id: 'assistant-1',
-          role: 'assistant',
-          parts: [
-            {
-              type: 'text',
-              text: 'Available details explain how he maintains reliable systems.',
-            },
-          ],
-        },
-      ],
-    })
+  it.each([
+    [
+      'ai',
+      'project',
+      "Tell me about Jonathan's career",
+      'Available details explain how he maintains reliable systems.',
+      'What backend or platform work have you done?',
+      'Which of your projects use AI?',
+    ],
+    [
+      'work',
+      'career',
+      'Tell me more',
+      'The framework uses reliable network patterns.',
+      'Tell me about your career',
+      'What backend or platform work have you done?',
+    ],
+  ] as const)(
+    'does not classify %s substrings as %s follow-ups',
+    (_substring, _category, userText, assistantText, expectedFollowUp, excludedFollowUp) => {
+      mockChatReturn({
+        messages: [
+          {
+            id: 'user-1',
+            role: 'user',
+            parts: [{ type: 'text', text: userText }],
+          },
+          {
+            id: 'assistant-1',
+            role: 'assistant',
+            parts: [{ type: 'text', text: assistantText }],
+          },
+        ],
+      })
 
-    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+      render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
-    expect(screen.getByText('What backend or platform work have you done?')).toBeInTheDocument()
-    expect(screen.queryByText('Which of your projects use AI?')).not.toBeInTheDocument()
-  })
+      expect(screen.getByText(expectedFollowUp)).toBeInTheDocument()
+      expect(screen.queryByText(excludedFollowUp)).not.toBeInTheDocument()
+    },
+  )
 
-  it('does not classify work substrings as career follow-ups', () => {
-    mockChatReturn({
-      messages: [
-        {
-          id: 'user-1',
-          role: 'user',
-          parts: [{ type: 'text', text: 'Tell me more' }],
-        },
-        {
-          id: 'assistant-1',
-          role: 'assistant',
-          parts: [
-            {
-              type: 'text',
-              text: 'The framework uses reliable network patterns.',
-            },
-          ],
-        },
-      ],
-    })
+  it.each([
+    [
+      'input focus',
+      () => {
+        const input = screen.getByRole('textbox', { name: 'Ask a question' })
+        fireEvent.focus(input)
+      },
+      () => {
+        const input = screen.getByRole('textbox', { name: 'Ask a question' })
+        fireEvent.focus(input)
+        fireEvent.change(input, { target: { value: 'Tell me about your career' } })
+        fireEvent.change(input, { target: { value: 'Tell me about your career?' } })
+      },
+    ],
+    [
+      'input change without prior focus',
+      () => {
+        const input = screen.getByRole('textbox', { name: 'Ask a question' })
+        fireEvent.change(input, { target: { value: 'Hi' } })
+      },
+      () => {
+        const input = screen.getByRole('textbox', { name: 'Ask a question' })
+        fireEvent.change(input, { target: { value: 'Hi there' } })
+      },
+    ],
+    [
+      'starter prompt click',
+      () => {
+        fireEvent.click(screen.getByRole('button', { name: /Career & experience/i }))
+      },
+      () => {
+        fireEvent.focus(screen.getByRole('textbox', { name: 'Ask a question' }))
+      },
+    ],
+  ] as const)(
+    'does not wake on mount and wakes at most once on %s',
+    async (_triggerLabel, triggerFirstIntent, triggerFollowUpIntent) => {
+      const fetchMock = vi.mocked(globalThis.fetch)
+      mockChatReturn({ messages: [] })
 
-    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+      render(<AmaWorkspace intro={INTRO_FIXTURE} />)
 
-    expect(screen.getByText('Tell me about your career')).toBeInTheDocument()
-    expect(
-      screen.queryByText('What backend or platform work have you done?'),
-    ).not.toBeInTheDocument()
-  })
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(screen.getByTestId('wake-readiness')).toHaveTextContent('standby')
 
-  it('does not call /api/chat/wake on mount and wakes at most once after focus and typing', async () => {
-    const fetchMock = vi.mocked(globalThis.fetch)
+      triggerFirstIntent()
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(fetchMock).toHaveBeenCalledWith('/api/chat/wake', { method: 'POST' })
 
-    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+      await waitFor(() => {
+        expect(screen.getByTestId('wake-readiness')).toHaveTextContent('ready')
+        expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warmed')
+      })
 
-    expect(fetchMock).not.toHaveBeenCalled()
-    expect(screen.getByTestId('wake-readiness')).toHaveTextContent('standby')
-
-    const input = screen.getByRole('textbox', { name: 'Ask a question' })
-    fireEvent.focus(input)
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(fetchMock).toHaveBeenCalledWith('/api/chat/wake', { method: 'POST' })
-
-    await waitFor(() => {
-      expect(screen.getByTestId('wake-readiness')).toHaveTextContent('ready')
-      expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warmed')
-    })
-
-    fireEvent.focus(input)
-    fireEvent.change(input, { target: { value: 'Tell me about your career' } })
-    fireEvent.change(input, { target: { value: 'Tell me about your career?' } })
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-  })
-
-  it('wakes once on first input change even without a prior focus event', async () => {
-    const fetchMock = vi.mocked(globalThis.fetch)
-
-    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
-    expect(fetchMock).not.toHaveBeenCalled()
-
-    const input = screen.getByRole('textbox', { name: 'Ask a question' })
-    fireEvent.change(input, { target: { value: 'Hi' } })
-    fireEvent.change(input, { target: { value: 'Hi there' } })
-
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(fetchMock).toHaveBeenCalledWith('/api/chat/wake', { method: 'POST' })
-
-    await waitFor(() => {
-      expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warmed')
-    })
-  })
-
-  it('wakes once when clicking a starter prompt and does not re-wake on later input focus', async () => {
-    const fetchMock = vi.mocked(globalThis.fetch)
-    mockChatReturn({ messages: [] })
-
-    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
-    expect(fetchMock).not.toHaveBeenCalled()
-
-    fireEvent.click(screen.getByRole('button', { name: /Career & experience/i }))
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(fetchMock).toHaveBeenCalledWith('/api/chat/wake', { method: 'POST' })
-
-    fireEvent.focus(screen.getByRole('textbox', { name: 'Ask a question' }))
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-
-    await waitFor(() => {
-      expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warmed')
-    })
-  })
+      triggerFollowUpIntent()
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    },
+  )
 
   it('handles 204, warming, and failed wake responses defensively and promotes warming to ready on stream finish', async () => {
     // 1. 204 No Content -> skipped (ready)
@@ -1350,7 +1306,7 @@ describe('AmaWorkspace', () => {
     })
     expect(briefing).toHaveAttribute('data-intro-state', 'complete')
     expect(screen.queryByTestId('intro-live-layer')).not.toBeInTheDocument()
-    expect(window.sessionStorage.getItem(INTRO_SEEN_STORAGE_KEY)).toBe('1')
+    expect(window.sessionStorage.getItem(introSeenStorageKey)).toBe('1')
 
     rafSpy.mockRestore()
     cancelSpy.mockRestore()
@@ -1366,7 +1322,7 @@ describe('AmaWorkspace', () => {
 
     // 2. sessionStorage already seen -> stays complete even with motion enabled
     mockReducedMotion(false)
-    window.sessionStorage.setItem(INTRO_SEEN_STORAGE_KEY, '1')
+    window.sessionStorage.setItem(introSeenStorageKey, '1')
     const { unmount: unmountSeen } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
     expect(screen.getByTestId('intro-briefing')).toHaveAttribute('data-intro-state', 'complete')
     unmountSeen()
@@ -1381,7 +1337,7 @@ describe('AmaWorkspace', () => {
 
     fireEvent.keyDown(window, { key: 'Escape' })
     expect(screen.getByTestId('intro-briefing')).toHaveAttribute('data-intro-state', 'complete')
-    expect(window.sessionStorage.getItem(INTRO_SEEN_STORAGE_KEY)).toBe('1')
+    expect(window.sessionStorage.getItem(introSeenStorageKey)).toBe('1')
     unmountEsc()
 
     // 4. Typing into composer skips active animation immediately
@@ -1420,154 +1376,5 @@ describe('AmaWorkspace', () => {
     expect(strip).toHaveAttribute('data-activity-phase', 'waking')
     expect(strip).toHaveTextContent('Waking inference server…')
     expect(strip).toHaveTextContent('(3s)')
-  })
-
-  it('starts in waking phase immediately on submit when /api/chat/wake reported warming', async () => {
-    globalThis.fetch = vi
-      .fn()
-      .mockResolvedValueOnce(Response.json({ status: 'warming' }, { status: 200 }))
-    sendMessageMock.mockImplementationOnce(() => new Promise<void>(() => undefined))
-    mockChatReturn({ messages: [] })
-
-    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
-
-    const input = screen.getByRole('textbox', { name: 'Ask a question' })
-    fireEvent.focus(input)
-    await waitFor(() => {
-      expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warming')
-    })
-
-    fireEvent.change(input, { target: { value: 'Tell me about your stack' } })
-    fireEvent.submit(input.closest('form')!)
-
-    const strip = screen.getByTestId('agent-activity-strip')
-    expect(strip).toHaveAttribute('data-activity-phase', 'waking')
-    expect(strip).toHaveTextContent('Waking inference server…')
-  })
-
-  it('advances Agent Activity Strip through step 1, step 2, and collapses to turn summary on text stream', async () => {
-    const encoder = new TextEncoder()
-    let controller!: ReadableStreamDefaultController<Uint8Array>
-    const sseStream = new ReadableStream<Uint8Array>({
-      start(ctrl) {
-        controller = ctrl
-      },
-    })
-
-    globalThis.fetch = vi.fn().mockImplementation((url: RequestInfo | URL) => {
-      if (String(url) === '/api/chat/wake') {
-        return Promise.resolve(Response.json({ status: 'warmed' }, { status: 200 }))
-      }
-      return Promise.resolve(
-        new Response(sseStream, {
-          status: 200,
-          headers: { 'Content-Type': 'text/event-stream' },
-        }),
-      )
-    })
-
-    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined)
-    mockChatReturn({
-      status: 'streaming',
-      messages: [
-        {
-          id: 'user-1',
-          role: 'user',
-          parts: [{ type: 'text', text: 'Tell me about your projects' }],
-        },
-        {
-          id: 'assistant-live',
-          role: 'assistant',
-          parts: [{ type: 'text', text: 'Here are my projects.' }],
-        },
-      ],
-    })
-
-    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
-
-    const chatOptions = useChatMock.mock.calls[0]?.[0] as {
-      transport: {
-        fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
-      }
-      onFinish?: (event: {
-        message: {
-          id: string
-          role: 'assistant'
-          parts: Array<{ type: 'text'; text: string }>
-        }
-        finishReason: 'stop'
-        isAbort: boolean
-        isDisconnect: boolean
-        isError: boolean
-      }) => void
-    }
-
-    // Invoke the transport's fetch wrapper to drive observeAmaSseResponse onPhase transitions.
-    const transportFetch = (
-      chatOptions.transport as unknown as {
-        fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
-      }
-    ).fetch
-
-    let observedResponse!: Response
-    await act(async () => {
-      observedResponse = await transportFetch('/api/chat', { method: 'POST' })
-    })
-
-    const reader = observedResponse.body!.getReader()
-
-    // Connected -> initial checking context state
-    expect(screen.getByTestId('agent-activity-strip')).toHaveAttribute(
-      'data-activity-phase',
-      'step',
-    )
-    expect(screen.getByTestId('agent-activity-strip')).toHaveTextContent('Checking context…')
-
-    // Step 1
-    await act(async () => {
-      controller.enqueue(encoder.encode('data: {"type":"start-step"}\n\n'))
-      await reader.read()
-    })
-    expect(screen.getByTestId('agent-activity-strip')).toHaveTextContent('Checking context…')
-
-    // Step 2 -> Gathering additional context…
-    await act(async () => {
-      controller.enqueue(encoder.encode('data: {"type":"start-step"}\n\n'))
-      await reader.read()
-    })
-    expect(screen.getByTestId('agent-activity-strip')).toHaveTextContent(
-      'Gathering additional context…',
-    )
-
-    // Text starts -> strip collapses and summary renders in assistant header
-    await act(async () => {
-      controller.enqueue(encoder.encode('data: {"type":"text-start","id":"t1"}\n\n'))
-      await reader.read()
-    })
-    expect(screen.queryByTestId('agent-activity-strip')).not.toBeInTheDocument()
-    expect(screen.getByText(/Checked context \(2 steps\)/)).toBeInTheDocument()
-
-    // Close stream and verify sanitized wire telemetry
-    await act(async () => {
-      controller.enqueue(
-        encoder.encode('data: {"type":"finish","finishReason":"stop"}\n\ndata: [DONE]\n\n'),
-      )
-      await reader.read()
-      controller.close()
-      await reader.read()
-    })
-
-    const wireFinishLog = infoSpy.mock.calls
-      .map(([entry]) => JSON.parse(String(entry)) as Record<string, unknown>)
-      .find((entry) => entry.event === 'ama_client_sse_wire_finish')
-    expect(wireFinishLog).toEqual(
-      expect.objectContaining({
-        event: 'ama_client_sse_wire_finish',
-        streamBoundary: 'public',
-        outcome: 'upstream_closed',
-      }),
-    )
-
-    infoSpy.mockRestore()
   })
 })

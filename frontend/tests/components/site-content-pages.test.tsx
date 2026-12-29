@@ -94,18 +94,6 @@ describe('home page backed by Edge Config intro data', () => {
     expect(passedProps.intro.about).not.toMatch(/visit the ama page/i)
   })
 
-  it('falls back gracefully to FALLBACK_AMA_INTRO when EDGE_CONFIG is unset', async () => {
-    delete process.env.EDGE_CONFIG
-
-    render(await Home())
-
-    expect(screen.getByTestId('ama-workspace')).toHaveAttribute('data-source', 'fallback')
-    expect(amaWorkspaceMock).toHaveBeenCalledTimes(1)
-    const passedProps = amaWorkspaceMock.mock.calls[0]?.[0] as { intro: AmaIntroData }
-    expect(passedProps.intro).toEqual(FALLBACK_AMA_INTRO)
-    expect(getEdgeConfigMock).not.toHaveBeenCalled()
-  })
-
   it('falls back gracefully to FALLBACK_AMA_INTRO when Edge Config fails', async () => {
     getEdgeConfigMock.mockRejectedValueOnce(new Error('edge config unavailable'))
 

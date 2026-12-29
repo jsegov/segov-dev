@@ -209,4 +209,4 @@ function useToast() {
   }
 }
 
-export { useToast, toast, TOAST_REMOVE_DELAY }
+export { useToast, toast }

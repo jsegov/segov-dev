@@ -5,7 +5,7 @@ import { ArrowUpRight } from 'lucide-react'
 import type { AmaIntroData } from '@/lib/ama-intro'
 import { cn } from '@/lib/utils'
 
-export const INTRO_SEEN_STORAGE_KEY = 'segov-dev:intro-seen:v1'
+const INTRO_SEEN_STORAGE_KEY = 'segov-dev:intro-seen:v1'
 const INTRO_REVEAL_DURATION_MS = 1400
 
 export interface IntroBriefingProps {
@@ -13,7 +13,6 @@ export interface IntroBriefingProps {
   skipSignal: number
   hasConversation: boolean
   onSelectPrompt: (prompt: string) => void
-  onSkip?: () => void
 }
 
 function hasSeenIntroInTab(): boolean {
@@ -92,7 +91,6 @@ export function IntroBriefing({
   skipSignal,
   hasConversation,
   onSelectPrompt,
-  onSkip,
 }: IntroBriefingProps) {
   const paragraphs = useMemo(
     () =>
@@ -130,18 +128,12 @@ export function IntroBriefing({
     }
   }, [])
 
-  const finishImmediately = useCallback(
-    (notifySkip = false) => {
-      stopAnimation()
-      setIntroState('complete')
-      setRevealedTokens(totalTokens)
-      markIntroSeenInTab()
-      if (notifySkip) {
-        onSkip?.()
-      }
-    },
-    [onSkip, stopAnimation, totalTokens],
-  )
+  const finishImmediately = useCallback(() => {
+    stopAnimation()
+    setIntroState('complete')
+    setRevealedTokens(totalTokens)
+    markIntroSeenInTab()
+  }, [stopAnimation, totalTokens])
 
   useEffect(() => {
     if (
@@ -193,7 +185,7 @@ export function IntroBriefing({
     prevSkipSignalRef.current = skipSignal
 
     if (introState === 'animating' && (hasConversation || skipIncremented)) {
-      finishImmediately(false)
+      finishImmediately()
     }
   }, [finishImmediately, hasConversation, introState, skipSignal])
 
@@ -222,7 +214,7 @@ export function IntroBriefing({
           {isAnimating && (
             <button
               type="button"
-              onClick={() => finishImmediately(true)}
+              onClick={finishImmediately}
               aria-label="Skip intro animation"
               className="ml-auto font-mono text-xs text-muted-foreground underline decoration-border underline-offset-4 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
@@ -234,7 +226,7 @@ export function IntroBriefing({
 
       <div
         className={cn('grid grid-cols-1', isAnimating && 'cursor-pointer')}
-        onClick={isAnimating ? () => finishImmediately(true) : undefined}
+        onClick={isAnimating ? finishImmediately : undefined}
       >
         <div
           style={isAnimating ? { visibility: 'hidden' } : undefined}
@@ -280,9 +272,8 @@ export function IntroBriefing({
                 key={starter.command}
                 type="button"
                 data-starter-command={starter.command}
-                data-starter-prompt={starter.prompt}
                 onClick={() => {
-                  finishImmediately(true)
+                  finishImmediately()
                   onSelectPrompt(starter.command)
                 }}
                 className="group flex w-full items-start justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-3 text-left transition-colors hover:border-foreground/35 hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
