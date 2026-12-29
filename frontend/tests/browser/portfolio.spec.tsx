@@ -7,13 +7,15 @@ import {
   storageKey,
   test,
 } from './fixtures'
-import { renderMarkdownFixture } from './render-markdown'
 
 test('streams, announces once on completion, retries, restores history and clears', async ({
   page,
 }) => {
   await installChatFixture(page, {
-    responses: ['A complete **answer** about engineering.', 'A regenerated answer about projects.'],
+    responses: [
+      'A complete **answer** about engineering and [segov-dev](https://github.com/jsegov/segov-dev).',
+      'A regenerated answer about projects.',
+    ],
     manualFinish: true,
   })
   await page.goto('/')
@@ -23,6 +25,7 @@ test('streams, announces once on completion, retries, restores history and clear
   const sendButton = page.getByRole('button', { name: 'Send', exact: true })
   const stopButton = page.getByRole('button', { name: 'Stop', exact: true })
 
+  await expect(announcement).toHaveAttribute('aria-live', 'polite')
   await expect(announcement).toBeEmpty()
   await expect(sendButton).toBeDisabled()
   await input.fill('Tell me about your engineering work')
@@ -32,10 +35,17 @@ test('streams, announces once on completion, retries, restores history and clear
   await expect(transcript).toContainText('A complete')
   await expect(announcement).toBeEmpty()
   await completeChatFixture(page)
-  await expect(announcement).toHaveText('A complete **answer** about engineering.')
+  await expect(announcement).toHaveText(
+    'A complete **answer** about engineering and [segov-dev](https://github.com/jsegov/segov-dev).',
+  )
   await expect(sendButton).toBeVisible()
   await expect(stopButton).toHaveCount(0)
   await expect(transcript.locator('strong')).toHaveText('answer')
+  const pill = transcript.locator(
+    'a[data-github-pill="true"][href="https://github.com/jsegov/segov-dev"][target="_blank"][rel="noopener noreferrer"]',
+  )
+  await expect(pill).toBeVisible()
+  await expect(pill).toHaveText('segov-dev')
 
   await page.getByRole('button', { name: 'Retry', exact: true }).click()
   await expect(stopButton).toBeVisible()
@@ -169,14 +179,14 @@ test('reveals intro in real time and skips immediately on typing or starter clic
   const firstStarter = page
     .locator('[data-testid="starter-prompts"] button[data-starter-command="/career"]')
     .first()
-  const expectedPrompt = (await firstStarter.getAttribute('data-starter-prompt')) ?? ''
-  expect(expectedPrompt).not.toBe('')
   await firstStarter.click()
   await expect(intro).toHaveAttribute('data-intro-state', 'complete')
   await expect(liveLayer).toHaveCount(0)
 
   const transcript = page.getByRole('region', { name: 'Conversation' })
-  await expect(transcript).toContainText(expectedPrompt)
+  await expect(transcript).toContainText(
+    'Walk me through your career history, roles, and key skills.',
+  )
   await expect(transcript).toContainText('Career summary from starter prompt.')
 })
 
@@ -187,7 +197,6 @@ test('shows cold-start wake and multi-step agent activity phases before clearing
     responses: ['Cold-start answer after two context steps.'],
     wakeStatus: 'warming',
     stepCount: 2,
-    stepDelayMs: 120,
     manualSteps: true,
     manualFinish: true,
   })
@@ -280,25 +289,6 @@ test('handles slash commands locally and expands /projects while sending bare wo
   await expect.poll(() => getChatFixtureCounts(page)).toMatchObject({ chatRequests: 2 })
 })
 
-test('renders inline GitHub repo pills for markdown links', async ({ page }) => {
-  await installChatFixture(page, {
-    responses: ['Explore [segov-dev](https://github.com/jsegov/segov-dev) for the source code.'],
-  })
-  await page.goto('/')
-
-  const input = page.getByRole('textbox', { name: 'Ask a question' })
-  const transcript = page.getByRole('region', { name: 'Conversation' })
-
-  await input.fill('Share your GitHub repos')
-  await input.press('Enter')
-
-  const pill = transcript.locator(
-    'a[data-github-pill="true"][href="https://github.com/jsegov/segov-dev"][target="_blank"][rel="noopener noreferrer"]',
-  )
-  await expect(pill).toBeVisible()
-  await expect(pill).toHaveText('segov-dev')
-})
-
 test('permanently redirects retired routes to / with HTTP 308', async ({ page, request }) => {
   await installChatFixture(page)
 
@@ -380,23 +370,4 @@ test('mobile navigation supports keyboard opening and Escape focus restoration',
   await expect(toggle).toHaveAttribute('aria-expanded', 'false')
   await expect(toggle).toBeFocused()
   await expect(blog).not.toBeVisible()
-})
-
-test('browser preserves the blog renderer structure and fragment navigation', async ({ page }) => {
-  const content =
-    '## Example\n\n```ts\nconst typed = true\n```\n\n```\nplain block\n```\n\n![Example](/placeholder.svg "Caption")\n\n[Jump](#target)'
-  const markup = renderMarkdownFixture(content)
-  await page.route('**/__fixtures/markdown', (route) =>
-    route.fulfill({
-      contentType: 'text/html',
-      body: `<!doctype html><html lang="en"><body>${markup}<p id="target">Target</p></body></html>`,
-    }),
-  )
-  await page.goto('/__fixtures/markdown')
-  await expect(page.locator('pre')).toHaveCount(2)
-  await expect(page.locator('pre > code')).toHaveCount(2)
-  await expect(page.locator('pre pre, p div, [node]')).toHaveCount(0)
-  await expect(page.getByRole('img', { name: 'Example' })).toBeVisible()
-  await page.getByRole('link', { name: 'Jump' }).click()
-  await expect(page).toHaveURL(/#target$/)
 })

@@ -1,7 +1,9 @@
 import React, { useEffect } from 'react'
 import { act, cleanup, render, renderHook, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { TOAST_REMOVE_DELAY, toast, useToast } from '@/hooks/use-toast'
+import { toast, useToast } from '@/hooks/use-toast'
+
+const EXPECTED_TOAST_REMOVE_DELAY_MS = 5_000
 
 function EmitOnMount() {
   useEffect(() => {
@@ -38,7 +40,7 @@ afterEach(() => {
   const { result, unmount } = renderHook(() => useToast())
   act(() => {
     result.current.dismiss()
-    vi.advanceTimersByTime(TOAST_REMOVE_DELAY)
+    vi.advanceTimersByTime(EXPECTED_TOAST_REMOVE_DELAY_MS)
   })
   unmount()
   vi.useRealTimers()
@@ -55,7 +57,7 @@ describe('toast store subscription', () => {
     expect(screen.getByText('Local history unavailable')).toBeInTheDocument()
   })
 
-  it('marks a dismissed toast closed and removes it after TOAST_REMOVE_DELAY', () => {
+  it('marks a dismissed toast closed and removes it after 5,000ms', () => {
     vi.useFakeTimers()
     render(<Notices />)
 
@@ -74,7 +76,7 @@ describe('toast store subscription', () => {
     expect(screen.getByText('Saved changes')).toHaveAttribute('data-open', 'false')
 
     act(() => {
-      vi.advanceTimersByTime(TOAST_REMOVE_DELAY - 1)
+      vi.advanceTimersByTime(EXPECTED_TOAST_REMOVE_DELAY_MS - 1)
     })
     expect(screen.getByText('Saved changes')).toBeInTheDocument()
 
@@ -84,7 +86,7 @@ describe('toast store subscription', () => {
     expect(screen.queryByText('Saved changes')).not.toBeInTheDocument()
   })
 
-  it('removes all dismissed toasts after the delay when dismiss is called without an id', () => {
+  it('removes all dismissed toasts after 5,000ms when dismiss is called without an id', () => {
     vi.useFakeTimers()
     render(
       <>
@@ -109,10 +111,31 @@ describe('toast store subscription', () => {
     expect(screen.getByText('Second notice')).toHaveAttribute('data-open', 'false')
 
     act(() => {
-      vi.advanceTimersByTime(TOAST_REMOVE_DELAY)
+      vi.advanceTimersByTime(EXPECTED_TOAST_REMOVE_DELAY_MS - 1)
+    })
+    expect(screen.getByText('First notice')).toBeInTheDocument()
+    expect(screen.getByText('Second notice')).toBeInTheDocument()
+
+    act(() => {
+      vi.advanceTimersByTime(1)
     })
 
     expect(screen.queryByText('First notice')).not.toBeInTheDocument()
     expect(screen.queryByText('Second notice')).not.toBeInTheDocument()
+  })
+
+  it('evicts the oldest toast once more than 5 active toasts are queued', () => {
+    render(<Notices />)
+
+    act(() => {
+      for (let index = 1; index <= 6; index += 1) {
+        toast({ title: `Notice ${index}` })
+      }
+    })
+
+    expect(screen.queryByText('Notice 1')).not.toBeInTheDocument()
+    for (let index = 2; index <= 6; index += 1) {
+      expect(screen.getByText(`Notice ${index}`)).toBeInTheDocument()
+    }
   })
 })

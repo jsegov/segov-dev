@@ -1,7 +1,5 @@
 export type AmaWakeUiState = 'idle' | 'warming' | 'warmed' | 'skipped' | 'failed'
 
-export type AmaWakeFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
-
 const VALID_WAKE_STATES = new Set<AmaWakeUiState>(['skipped', 'warmed', 'warming', 'failed'])
 
 function isWakeResultState(value: unknown): value is Exclude<AmaWakeUiState, 'idle'> {
@@ -13,15 +11,9 @@ function isWakeResultState(value: unknown): value is Exclude<AmaWakeUiState, 'id
  * intent. Defensively handles `204`, non-JSON payloads, non-OK HTTP responses,
  * and network errors so UI readiness tracking never throws.
  */
-export async function wakeAmaInference(
-  fetchImpl: AmaWakeFetch = globalThis.fetch,
-  options?: { signal?: AbortSignal },
-): Promise<AmaWakeUiState> {
+export async function wakeAmaInference(): Promise<AmaWakeUiState> {
   try {
-    const init: RequestInit = options?.signal
-      ? { method: 'POST', signal: options.signal }
-      : { method: 'POST' }
-    const response = await fetchImpl('/api/chat/wake', init)
+    const response = await globalThis.fetch('/api/chat/wake', { method: 'POST' })
 
     if (!response.ok) {
       return 'failed'
