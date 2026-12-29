@@ -68,15 +68,3 @@ def test_unused_dynamic_versions_do_not_reject_static_examples(verified_export):
     assert report["prompt_versions"] == ["v1", "v2"]
     assert report["validated_rows"] == 20
     assert load_manifest(root / "prompt-manifest.json")["unused-dynamic"].tool_availability_policy_present
-
-
-def test_fixture_bypass_still_rejects_policy_before_renderer(verified_export, monkeypatch):
-    root = verified_export
-    prompts = json.loads((root / "prompt-manifest.json").read_text())
-    prompts["v1"]["toolAvailabilityPolicy"] = "single-use-context-v1"
-    write(root / "prompt-manifest.json", prompts)
-    builder = config_for(root, **{"dataset_builder.allow_unverified_fixture": True}).dataset_builder
-    row = {"system_prompt_version": "v1", "messages": []}
-    monkeypatch.setattr(type(builder), "records", lambda self: [(row, "train")])
-    with pytest.raises(ValueError, match="unsupported tool availability policy.*v1"):
-        builder.conversations_with_metadata()

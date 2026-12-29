@@ -5,7 +5,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { normalizeMessages } from './normalize.mjs'
 
-export function canonical(value) {
+function canonical(value) {
   if (value instanceof Date) return value.toISOString()
   if (Array.isArray(value)) return value.map(canonical)
   if (value && typeof value === 'object')
@@ -17,7 +17,7 @@ export function canonical(value) {
   if (typeof value === 'number' && !Number.isFinite(value)) throw new Error('non-finite number')
   return value
 }
-export function canonicalJson(value) {
+function canonicalJson(value) {
   if (value instanceof Date) return JSON.stringify(value.toISOString())
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
   if (value && typeof value === 'object')
@@ -35,8 +35,8 @@ const json = (file) => JSON.parse(readFileSync(file, 'utf8'))
 const lines = (file) => readFileSync(file, 'utf8').split('\n').filter(Boolean).map(JSON.parse)
 const write = (dir, name, value) =>
   writeFileSync(path.join(dir, name), JSON.stringify(value, null, 2) + '\n')
-export const seal = (value) => ({ ...value, artifact_sha256: digest(value) })
-export function verify(value, kind) {
+const seal = (value) => ({ ...value, artifact_sha256: digest(value) })
+function verify(value, kind) {
   const { artifact_sha256, ...payload } = value
   if (value.schema_version !== 1 || value.kind !== kind || digest(payload) !== artifact_sha256)
     throw new Error(`invalid ${kind} manifest`)
@@ -46,7 +46,7 @@ function newDirectory(dir) {
   if (existsSync(dir)) throw new Error(`output already exists: ${dir}`)
   mkdirSync(dir, { recursive: true })
 }
-export const questionHash = (text) =>
+const questionHash = (text) =>
   digest(text.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim())
 
 // This is prompt-policy metadata, not an inference call setting. Preserve the raw
@@ -106,7 +106,7 @@ export function writeSnapshot(rows, prompts, outDir, filters = {}) {
   return manifest
 }
 
-export function resolveRows(rows) {
+function resolveRows(rows) {
   const groups = new Map()
   for (const row of rows) {
     if (!groups.has(row.conversation_id)) groups.set(row.conversation_id, [])
@@ -378,8 +378,8 @@ export async function snapshotOnline(outDir, options = {}) {
     const { neon } = await import('@neondatabase/serverless')
     sql = neon(process.env.DATABASE_URL)
   }
-  const like = options.like ?? process.env.TRACE_ID_LIKE ?? 'synth-%',
-    notLike = options.notLike ?? process.env.TRACE_ID_NOT_LIKE ?? 'synth-smoke%'
+  const like = process.env.TRACE_ID_LIKE ?? 'synth-%',
+    notLike = process.env.TRACE_ID_NOT_LIKE ?? 'synth-smoke%'
   const rows = []
   let cursor = null
   for (;;) {

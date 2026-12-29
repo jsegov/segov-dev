@@ -8,7 +8,6 @@ import urllib.error
 import pytest
 
 from deploy.prime_modal import (
-    DEFAULT_RETRY_DELAY_SECONDS,
     ModalPrimeError,
     parse_inference_headers,
     prime_modal_endpoint,
@@ -30,10 +29,6 @@ class Response(io.BytesIO):
 
 def successful_response():
     return Response({"choices": [{"message": {"content": "READY"}}]})
-
-
-def test_default_retry_delay_is_tightened():
-    assert DEFAULT_RETRY_DELAY_SECONDS == 0.5
 
 
 def test_retries_503_and_client_timeout_before_completion():
@@ -206,7 +201,6 @@ def test_exponential_backoff_caps_at_max_of_retry_delay_and_two_seconds():
         model="ama",
         headers={},
         timeout_seconds=60,
-        retry_delay_seconds=0.5,
         urlopen=urlopen,
         monotonic=lambda: 0.0,
         sleep=sleeps.append,

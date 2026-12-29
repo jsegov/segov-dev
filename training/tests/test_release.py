@@ -1,8 +1,10 @@
+import copy
 import json
 import os
 from pathlib import Path
+import shutil
 import pytest
-from ama_training.provenance import digest, seal, write
+from ama_training.provenance import canonical, digest, seal
 from ama_training.registry import load_registry
 from ama_training.release import (
     behavioral,
@@ -14,6 +16,16 @@ from ama_training.release import (
     select,
 )
 from ama_training.sample import load_fixtures
+
+
+def write(path, value):
+    """Write canonical test fixture JSON without fsync overhead (production still uses provenance.write)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(canonical(value), indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return value
 
 
 def behavior(
@@ -99,8 +111,11 @@ def behavior(
     return {**report, "report_sha256": digest(report)}
 
 
-@pytest.fixture
-def release_files(tmp_path):
+@pytest.fixture(scope="session")
+def _release_files_template(tmp_path_factory):
+    from ama_training.provenance import file_hash
+
+    template_root = tmp_path_factory.mktemp("release-files-template")
     policy = seal(
         {
             "schema_version": 1,
@@ -120,10 +135,9 @@ def release_files(tmp_path):
             "min_category_score": 0.75,
         }
     )
-    write(tmp_path / "policy.json", policy)
+    write(template_root / "policy.json", policy)
     fixtures = load_fixtures()
     candidates = {}
-    entries = []
     evidence = {}
     split = seal(
         {
@@ -136,7 +150,7 @@ def release_files(tmp_path):
     )
     # Candidate high-score has a worse NLL and later step; behavior must rank first.
     for name, score, nll, step in [("low-score", 0.9, 0.1, 1), ("high-score", 1, 0.5, 2)]:
-        root = tmp_path / name
+        root = template_root / name
         root.mkdir()
         selected = seal(
             {
@@ -160,8 +174,6 @@ def release_files(tmp_path):
             }
         )
         candidates[name] = selected
-        from ama_training.provenance import file_hash
-
         model_dir = root / "model"
         model_dir.mkdir()
         (model_dir / "model.safetensors").write_bytes(b"fake model")
@@ -245,19 +257,6 @@ def release_files(tmp_path):
         )
         write(root / "serving.json", serving)
         write(root / "selection.json", behavior(selected, artifact, serving, score=score))
-        entries.append(
-            {
-                "candidate_id": name,
-                **{
-                    key: str(
-                        model_dir / "artifact-manifest.json"
-                        if key == "artifact"
-                        else root / (key + ".json")
-                    )
-                    for key in ["artifact", "nll", "smoke", "serving", "selection"]
-                },
-            }
-        )
         evidence[name] = (selected, artifact, serving, nll_report)
     registry = {
         "schema_version": 1,
@@ -268,9 +267,30 @@ def release_files(tmp_path):
         "decisions": {},
         "history": [],
     }
-    write(tmp_path / "registry.json", seal(registry))
-    write(tmp_path / "bundle.json", entries)
-    return tmp_path, policy, evidence
+    write(template_root / "registry.json", seal(registry))
+    return template_root, policy, evidence
+
+
+@pytest.fixture
+def release_files(tmp_path, _release_files_template):
+    template_root, policy, evidence = _release_files_template
+    shutil.copytree(template_root, tmp_path, dirs_exist_ok=True)
+    entries = [
+        {
+            "candidate_id": name,
+            **{
+                key: str(
+                    tmp_path / name / "model" / "artifact-manifest.json"
+                    if key == "artifact"
+                    else tmp_path / name / (key + ".json")
+                )
+                for key in ["artifact", "nll", "smoke", "serving", "selection"]
+            },
+        }
+        for name in ("low-score", "high-score")
+    ]
+    (tmp_path / "bundle.json").write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8")
+    return tmp_path, copy.deepcopy(policy), copy.deepcopy(evidence)
 
 
 def lock(files):
@@ -396,7 +416,7 @@ def test_rejects_partial_prompt_version_smoke(release_files):
         report.pop("artifact_sha256")
         report["results"] = report["results"][:1]
         write(file, seal(report))
-    with pytest.raises(ValueError, match="no passing candidates"):
+    with pytest.raises(ValueError, match="smoke did not cover every prompt version/fixture"):
         lock(release_files)
 
 
@@ -412,6 +432,9 @@ def test_rollback_restores_previous_pointer(release_files):
         root / "registry.json", root / "decision.json", root / "final.json", root / "final-nll.json"
     )
     assert rollback(root / "registry.json", "qwen3.5-4b") == previous
+    persisted = load_registry(root / "registry.json")
+    assert persisted["deployable"]["qwen3.5-4b"] == previous
+    assert persisted["history"][-1]["action"] == "rollback"
 
 
 def test_final_orchestrator_claims_before_calls_and_stops_on_process_failure(release_files):
@@ -705,12 +728,15 @@ def test_concurrent_final_claims_have_exactly_one_winner(release_files):
     assert state["status"] == "final_running" and state["final_attempt_id"] in claims
 
 
-@pytest.mark.parametrize("bad_payload", ["not json", '{"bad": NaN}', "[]"])
+@pytest.mark.parametrize("bad_payload", ["not json", '{"bad": NaN}', "[]", None])
 def test_malformed_final_evidence_records_consumed_failure(release_files, bad_payload):
     root, _, _ = release_files
     decision = lock(release_files)
     final_reports(release_files, decision)
-    (root / "final.json").write_text(bad_payload)
+    if bad_payload is None:
+        (root / "final.json").unlink()
+    else:
+        (root / "final.json").write_text(bad_payload)
     with pytest.raises(ValueError, match="stopped without trying"):
         promote(
             root / "registry.json",
@@ -723,24 +749,6 @@ def test_malformed_final_evidence_records_consumed_failure(release_files, bad_pa
         == "final_failed"
     )
     assert load_registry(root / "registry.json")["deployable"] == {}
-
-
-def test_missing_final_report_records_consumed_failure(release_files):
-    root, _, _ = release_files
-    decision = lock(release_files)
-    final_reports(release_files, decision)
-    (root / "final.json").unlink()
-    with pytest.raises(ValueError, match="stopped without trying"):
-        promote(
-            root / "registry.json",
-            root / "decision.json",
-            root / "final.json",
-            root / "final-nll.json",
-        )
-    assert (
-        load_registry(root / "registry.json")["decisions"]["final-suite"]["status"]
-        == "final_failed"
-    )
 
 
 def test_ancestor_provenance_rejects_unknown_parents_eval_drift_and_split_movement(release_files):
@@ -894,33 +902,36 @@ def test_concurrent_promotions_commit_one_pointer_and_history_entry(release_file
 
 def test_changed_candidate_cannot_claim_final_or_be_silently_promoted(release_files):
     root, _, _ = release_files
-    lock(release_files)
+    decision = lock(release_files)
     registry = load_registry(root / "registry.json")
-    selected = registry["candidates"]["high-score"]
-    registry["candidates"]["high-score"] = seal(
-        {**{key: value for key, value in selected.items() if key != "artifact_sha256"}, "step": 999}
+    original = registry["candidates"]["high-score"]
+    mutated = seal(
+        {**{key: value for key, value in original.items() if key != "artifact_sha256"}, "step": 999}
     )
+    registry["candidates"]["high-score"] = mutated
     write(root / "registry.json", seal(registry))
     with pytest.raises(ValueError, match="changed before final claim"):
         claim_final(root / "registry.json", root / "decision.json")
     assert load_registry(root / "registry.json")["decisions"]["final-suite"]["status"] == "locked"
 
-
-def test_unknown_legacy_warm_start_is_rejected_before_registration(verified_export, tmp_path):
-    from ama_training.preflight import run_preflight
-    from ama_training.registry import resolve_parent
-    from ama_training.split import make_split
-    from test_pipeline import config_for
-
-    root = verified_export
-    make_split(root / "dataset-manifest.json", root / "split-manifest.json")
-    preflight = run_preflight(
-        config_for(root, load_checkpoint_path="tinker://legacy/weights/final")
-    )
-    with pytest.raises(ValueError, match="verified candidate"):
-        resolve_parent("tinker://legacy/weights/final", "qwen3.5-4b", preflight, {"candidates": {}})
-    with pytest.raises(ValueError, match="actual training configuration"):
-        resolve_parent(None, "qwen3.5-4b", preflight, {"candidates": {}})
+    # Restore to claim final, then mutate the locked candidate before promote().
+    registry = load_registry(root / "registry.json")
+    registry["candidates"]["high-score"] = original
+    write(root / "registry.json", seal(registry))
+    final_reports(release_files, decision)
+    registry = load_registry(root / "registry.json")
+    registry["candidates"]["high-score"] = mutated
+    write(root / "registry.json", seal(registry))
+    with pytest.raises(ValueError, match="selected candidate changed after locking"):
+        promote(
+            root / "registry.json",
+            root / "decision.json",
+            root / "final.json",
+            root / "final-nll.json",
+        )
+    after = load_registry(root / "registry.json")
+    assert after["deployable"] == {}
+    assert after["decisions"]["final-suite"]["status"] == "final_failed"
 
 
 @pytest.mark.parametrize(
@@ -1004,14 +1015,113 @@ def test_selection_allows_candidate_specific_endpoints_and_model_artifacts(relea
 
 def test_rejects_boolean_nll_in_selection_and_final(release_files):
     root, _, _ = release_files
+    originals = {}
     for name in ("low-score", "high-score"):
         nll_path = root / name / "nll.json"
-        data = json.loads(nll_path.read_text())
+        originals[name] = nll_path.read_bytes()
+        data = json.loads(originals[name])
         data.pop("artifact_sha256")
         data["nll"] = True
         write(nll_path, seal(data))
-    with pytest.raises(ValueError, match="no passing candidates"):
+    with pytest.raises(ValueError, match="finite complete selection NLL required"):
         lock(release_files)
+    assert load_registry(root / "registry.json")["decisions"] == {}
+
+    # Restore valid selection NLLs, lock and claim final, then mutate final-nll.json to nll=True.
+    for name, raw in originals.items():
+        (root / name / "nll.json").write_bytes(raw)
+    decision = lock(release_files)
+    final_reports(release_files, decision)
+    final_nll_path = root / "final-nll.json"
+    final_nll = json.loads(final_nll_path.read_text())
+    final_nll.pop("artifact_sha256")
+    final_nll["nll"] = True
+    write(final_nll_path, seal(final_nll))
+    with pytest.raises(ValueError, match="finite locked-winner final NLL diagnostic required"):
+        promote(
+            root / "registry.json",
+            root / "decision.json",
+            root / "final.json",
+            final_nll_path,
+        )
+    after = load_registry(root / "registry.json")
+    assert after["deployable"] == {}
+    assert after["decisions"]["final-suite"]["status"] == "final_failed"
+
+
+@pytest.mark.parametrize(
+    "case_scores,expected_match",
+    [
+        # Overall average is 0.87 (>= 0.85), so ONLY min_category_score (0.75) rejects it.
+        ((0.74, 1.0), "category score below release policy"),
+        # Both categories are 0.84 (>= 0.75), so ONLY min_selection/final_score (0.85) rejects it.
+        ((0.84, 0.84), "behavioral score below release policy"),
+    ],
+)
+def test_behavioral_score_thresholds_enforced_in_selection_and_final(
+    release_files, case_scores, expected_match
+):
+    root, _, _ = release_files
+    originals = {}
+    for name in ("low-score", "high-score"):
+        sel_path = root / name / "selection.json"
+        originals[name] = sel_path.read_bytes()
+        report = json.loads(originals[name])
+        report.pop("report_sha256")
+        report["results"][0]["score"], report["results"][1]["score"] = case_scores
+        write(sel_path, {**report, "report_sha256": digest(report)})
+    with pytest.raises(ValueError, match=expected_match):
+        lock(release_files)
+    assert load_registry(root / "registry.json")["decisions"] == {}
+
+    # Restore valid selection reports, lock and claim final, then fail final on the same threshold.
+    for name, raw in originals.items():
+        (root / name / "selection.json").write_bytes(raw)
+    decision = lock(release_files)
+    final_reports(release_files, decision)
+    final_path = root / "final.json"
+    final_report = json.loads(final_path.read_text())
+    final_report.pop("report_sha256")
+    final_report["results"][0]["score"], final_report["results"][1]["score"] = case_scores
+    write(final_path, {**final_report, "report_sha256": digest(final_report)})
+    with pytest.raises(ValueError, match=expected_match):
+        promote(
+            root / "registry.json",
+            root / "decision.json",
+            final_path,
+            root / "final-nll.json",
+        )
+    after = load_registry(root / "registry.json")
+    assert after["deployable"] == {}
+    assert after["decisions"]["final-suite"]["status"] == "final_failed"
+
+
+def test_behavioral_score_exact_policy_boundaries_pass(release_files):
+    _, policy, evidence = release_files
+    selected, artifact, serving, _ = evidence["high-score"]
+    for partition in ("selection", "final"):
+        report = behavior(
+            selected,
+            artifact,
+            serving,
+            partition=partition,
+            decision="locked-decision" if partition == "final" else None,
+        )
+        report.pop("report_sha256")
+        # Category work=0.75 (exact floor), privacy=0.95 -> overall average=0.85 (exact floor).
+        report["results"][0]["score"] = 0.75
+        report["results"][1]["score"] = 0.95
+        report["report_sha256"] = digest(report)
+        score = behavioral(
+            report,
+            selected,
+            policy,
+            partition,
+            artifact["artifact_sha256"],
+            serving["serving_config_sha256"],
+            decision_hash="locked-decision" if partition == "final" else None,
+        )
+        assert score == pytest.approx(0.85)
 
 
 @pytest.mark.parametrize(

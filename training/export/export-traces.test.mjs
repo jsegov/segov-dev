@@ -1,17 +1,10 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import {
-  buildDataset,
-  digest,
-  questionHash,
-  resolveRows,
-  snapshotOnline,
-  verify,
-  writeSnapshot,
-} from './export-traces.mjs'
+import { buildDataset, digest, snapshotOnline, writeSnapshot } from './export-traces.mjs'
 
 const prompt = (version) => ({
   version,
@@ -179,14 +172,26 @@ test('already separated policy metadata is also unsupported, with counts on empt
 test('evaluation question fingerprint covers earlier context and normalized text', () => {
   const config = setup([
     row('good'),
-    row('eval', { input_messages: [{ role: 'user', content: '  FROZEN\n Question ' }] }),
+    row('eval', {
+      input_messages: [
+        { role: 'user', content: '  \uFB01 FROZEN\n Question ' },
+        { role: 'assistant', content: 'Earlier answer.' },
+        { role: 'user', content: 'completely unrelated followup' },
+      ],
+    }),
   ])
-  config.fingerprints.question_sha256 = [questionHash('frozen question')]
+  const expectedHash = createHash('sha256')
+    .update(JSON.stringify('fi frozen question'))
+    .digest('hex')
+  config.fingerprints.question_sha256 = [expectedHash]
   config.policy.evaluation_fingerprints_sha256 = digest(config.fingerprints)
   write(config.policyPath, config.policy)
   write(config.fingerprintsPath, config.fingerprints)
   buildDataset(config)
-  assert.equal(read(path.join(config.outDir, 'export-report.json')).qwen_examples, 1)
+  const report = read(path.join(config.outDir, 'export-report.json'))
+  assert.equal(report.qwen_examples, 1)
+  assert.equal(report.exclusion_counts.evaluation_contamination, 1)
+  assert.deepEqual(report.excluded, [{ trace_id: 'eval', reason: 'evaluation_contamination' }])
 })
 test('changed review hashes exclude the complete raw row with a counted reason', () => {
   const config = setup([row('good'), row('changed')])
@@ -200,23 +205,47 @@ test('changed review hashes exclude the complete raw row with a counted reason',
 })
 test('mixed prompt versions and pruned history cannot collapse', () => {
   const first = row('1', { conversation_id: 'synth-convo' })
-  const second = row('2', {
+  const contiguous = row('2', {
     conversation_id: 'synth-convo',
     turn: 2,
-    system_prompt_version: 'v2',
     input_messages: [
       ...first.input_messages,
       ...first.response_messages,
       { role: 'user', content: 'followup' },
     ],
   })
-  const config = setup([first, second])
-  buildDataset(config)
-  const report = read(path.join(config.outDir, 'export-report.json'))
-  assert.equal(report.qwen_examples, 2)
-  assert.equal(report.inkling_examples, 0)
-  const pruned = { ...second, input_messages: [{ role: 'user', content: 'followup' }] }
-  assert.equal(resolveRows([first, pruned]).groups[0].collapsible, false)
+  const mixed = { ...contiguous, system_prompt_version: 'v2' }
+  const mixedConfig = setup([first, mixed])
+  buildDataset(mixedConfig)
+  const mixedReport = read(path.join(mixedConfig.outDir, 'export-report.json'))
+  assert.equal(mixedReport.qwen_examples, 2)
+  assert.equal(mixedReport.inkling_examples, 0)
+  assert.deepEqual(mixedReport.collapsed_excluded, ['synth-convo'])
+
+  const pruned = row('2', {
+    conversation_id: 'synth-convo',
+    turn: 2,
+    input_messages: [{ role: 'user', content: 'followup' }],
+  })
+  const prunedConfig = setup([first, pruned])
+  buildDataset(prunedConfig)
+  const prunedReport = read(path.join(prunedConfig.outDir, 'export-report.json'))
+  assert.equal(prunedReport.qwen_examples, 2)
+  assert.equal(prunedReport.inkling_examples, 0)
+  assert.deepEqual(prunedReport.collapsed_excluded, ['synth-convo'])
+
+  // Positive control: contiguous same-version 2-turn conversation collapses into one Inkling row.
+  const validConfig = setup([first, contiguous])
+  buildDataset(validConfig)
+  const validReport = read(path.join(validConfig.outDir, 'export-report.json'))
+  assert.equal(validReport.qwen_examples, 2)
+  assert.equal(validReport.inkling_examples, 1)
+  assert.deepEqual(validReport.collapsed_excluded, [])
+  const inklingRow = JSON.parse(
+    readFileSync(path.join(validConfig.outDir, 'ama-traces-inkling.jsonl'), 'utf8').trim(),
+  )
+  assert.equal(inklingRow.turns, 2)
+  assert.deepEqual(inklingRow.trace_ids, ['1', '2'])
 })
 test('branch resolution precedes eligibility and chooses the embedded regeneration', () => {
   const a = row('a', {
@@ -239,10 +268,6 @@ test('branch resolution precedes eligibility and chooses the embedded regenerati
       { role: 'user', content: 'next' },
     ],
   })
-  assert.deepEqual(
-    resolveRows([a, b, c]).groups[0].chosen.map((r) => r.id),
-    ['b', 'c'],
-  )
   const config = setup([a, b, c])
   config.reviews.rows.b.decision = 'pending'
   write(config.reviewsPath, config.reviews)
@@ -309,7 +334,10 @@ test('snapshotOnline paginates with UUID cursors, omits cursor on page 1, and ba
     if (prevLike !== undefined) process.env.TRACE_ID_LIKE = prevLike
     if (prevNotLike !== undefined) process.env.TRACE_ID_NOT_LIKE = prevNotLike
   }
-  verify(manifest, 'ama_snapshot')
+  const { artifact_sha256, ...manifestPayload } = manifest
+  assert.equal(manifest.schema_version, 1)
+  assert.equal(manifest.kind, 'ama_snapshot')
+  assert.equal(artifact_sha256, digest(manifestPayload))
   assert.equal(manifest.row_count, 4)
   assert.deepEqual(manifest.filters, { like: 'synth-%', not_like: 'synth-smoke%' })
 

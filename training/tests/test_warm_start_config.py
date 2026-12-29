@@ -1,6 +1,7 @@
 """Keep original warm-start provenance while registry progress advances, entirely offline."""
 
 import json
+import shutil
 from types import SimpleNamespace
 
 import pytest
@@ -12,25 +13,11 @@ from ama_training.registry import candidate, load_registry, transaction
 from ama_training.split import make_split
 
 
-@pytest.fixture
-def warm_runs(verified_export, tmp_path, monkeypatch):
-    root = verified_export
-    registry = tmp_path / "registry.json"
-    monkeypatch.setattr(train, "CHECKPOINT_REGISTRY", registry)
-    make_split(root / "dataset-manifest.json", root / "split-manifest.json")
-    common = [
-        "preset=qwen3.5-4b",
-        f"dataset_builder.file_path={root / 'ama-traces-qwen.jsonl'}",
-        f"dataset_builder.manifest_path={root / 'prompt-manifest.json'}",
-        f"dataset_builder.dataset_manifest_path={root / 'dataset-manifest.json'}",
-        f"dataset_builder.split_manifest_path={root / 'split-manifest.json'}",
-    ]
-    calls = []
-
+def _make_train_without_network(root_dir, calls):
     async def train_without_network(config):
         calls.append(config)
         name = config.log_path.rsplit("/", 1)[-1]
-        path = tmp_path / name / "checkpoints.jsonl"
+        path = root_dir / name / "checkpoints.jsonl"
         path.write_text(
             json.dumps(
                 {
@@ -42,10 +29,32 @@ def warm_runs(verified_export, tmp_path, monkeypatch):
             + "\n"
         )
 
-    monkeypatch.setattr(train.train, "main", train_without_network)
-    args = {name: [*common, f"log_path={tmp_path / name}"] for name in ("base", "child", "next")}
-    train.main(args["base"])
-    train.main(args["child"])
+    return train_without_network
+
+
+@pytest.fixture(scope="session")
+def _warm_runs_template(tmp_path_factory, _verified_export_template, qwen_tokenizer):
+    template_root = tmp_path_factory.mktemp("warm-runs-template")
+    root = template_root / "dataset"
+    shutil.copytree(_verified_export_template, root)
+    registry = template_root / "registry.json"
+    make_split(root / "dataset-manifest.json", root / "split-manifest.json")
+    common = [
+        "preset=qwen3.5-4b",
+        f"dataset_builder.file_path={root / 'ama-traces-qwen.jsonl'}",
+        f"dataset_builder.manifest_path={root / 'prompt-manifest.json'}",
+        f"dataset_builder.dataset_manifest_path={root / 'dataset-manifest.json'}",
+        f"dataset_builder.split_manifest_path={root / 'split-manifest.json'}",
+    ]
+    calls = []
+    args = {
+        name: [*common, f"log_path={template_root / name}"] for name in ("base", "child", "next")
+    }
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(train, "CHECKPOINT_REGISTRY", registry)
+        mp.setattr(train.train, "main", _make_train_without_network(template_root, calls))
+        train.main(args["base"])
+        train.main(args["child"])
     candidates = {
         value["state_path"].split("/")[2]: value
         for value in load_registry(registry)["candidates"].values()
@@ -54,6 +63,52 @@ def warm_runs(verified_export, tmp_path, monkeypatch):
     assert candidates["child"]["warm_start"] == candidates["base"]["state_path"]
     pointer = load_registry(registry)["latest_training_state"]["qwen3.5-4b"]
     assert pointer["state_path"] == candidates["child"]["state_path"]
+    return template_root, calls
+
+
+@pytest.fixture
+def warm_runs(tmp_path, _warm_runs_template, monkeypatch):
+    template_root, template_calls = _warm_runs_template
+    shutil.copytree(template_root, tmp_path, dirs_exist_ok=True)
+    root = tmp_path / "dataset"
+    registry = tmp_path / "registry.json"
+    reg = load_registry(registry)
+    by_name = {
+        value["state_path"].split("/")[2]: (cid, value)
+        for cid, value in reg["candidates"].items()
+    }
+    base_id, base_val = by_name["base"]
+    child_id, child_val = by_name["child"]
+    new_base = seal(
+        {
+            **{k: v for k, v in base_val.items() if k != "artifact_sha256"},
+            "run_log": str((tmp_path / "base").resolve()),
+        }
+    )
+    new_child = seal(
+        {
+            **{k: v for k, v in child_val.items() if k != "artifact_sha256"},
+            "parent_candidate_sha256": new_base["artifact_sha256"],
+            "run_log": str((tmp_path / "child").resolve()),
+        }
+    )
+    reg["candidates"][base_id] = new_base
+    reg["candidates"][child_id] = new_child
+    reg["latest_training_state"]["qwen3.5-4b"]["run_log"] = str((tmp_path / "child").resolve())
+    registry.write_text(json.dumps(seal(reg), indent=2) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(train, "CHECKPOINT_REGISTRY", registry)
+    calls = list(template_calls)
+    monkeypatch.setattr(train.train, "main", _make_train_without_network(tmp_path, calls))
+    common = [
+        "preset=qwen3.5-4b",
+        f"dataset_builder.file_path={root / 'ama-traces-qwen.jsonl'}",
+        f"dataset_builder.manifest_path={root / 'prompt-manifest.json'}",
+        f"dataset_builder.dataset_manifest_path={root / 'dataset-manifest.json'}",
+        f"dataset_builder.split_manifest_path={root / 'split-manifest.json'}",
+    ]
+    args = {name: [*common, f"log_path={tmp_path / name}"] for name in ("base", "child", "next")}
+    candidates = {"base": new_base, "child": new_child}
     return SimpleNamespace(
         root=root, registry=registry, args=args, candidates=candidates, calls=calls
     )
@@ -142,7 +197,13 @@ def test_candidate_score_and_sample_reuse_original_arguments_after_registration(
             *runs.args[name],
         ]
     )
-    sample.main([*bindings, f"output={smoke_path}", "prompt_version=all", *runs.args[name]])
+    if name == "base" and partition == "selection":
+        monkeypatch.setattr(sample, "DEFAULT_REGISTRY", runs.registry)
+        monkeypatch.setattr(train, "CHECKPOINT_REGISTRY", tmp_path / "unused-train-registry.json")
+        sample_bindings = [f"candidate={selected['candidate_id']}"]
+    else:
+        sample_bindings = bindings
+    sample.main([*sample_bindings, f"output={smoke_path}", "prompt_version=all", *runs.args[name]])
     nll, smoke = read(nll_path, "ama_nll"), read(smoke_path, "ama_smoke")
     assert nll["nll"] == pytest.approx(1.25)
     assert "bpb" in nll and nll["bpb"] > 0
@@ -342,9 +403,28 @@ def test_warm_start_rejects_lora_rank_and_renderer_name_mismatch_in_train_valida
 
 
 def test_validate_checks_explicit_log_path_preflight_and_ignores_default_log_dir(
-    warm_runs, tmp_path
+    warm_runs, tmp_path, monkeypatch
 ):
     runs = warm_runs
+    # Populate a conflicting default log dir (with base's warm_start=None) and point the
+    # default registry elsewhere so both resume=explicit_log_path and registry= forwarding
+    # are genuinely exercised.
+    monkeypatch.setattr(train, "TRAINING_DIR", tmp_path)
+    default_log = tmp_path / "logs" / "ama-qwen3.5-4b"
+    default_log.mkdir(parents=True)
+    for filename in ("preflight.json", "run-manifest.json"):
+        (default_log / filename).write_bytes((tmp_path / "base" / filename).read_bytes())
+    unused_registry = tmp_path / "unused-default-registry.json"
+    monkeypatch.setattr(train, "CHECKPOINT_REGISTRY", unused_registry)
+
+    # Matching explicit log_path succeeds using child's saved parent and explicit registry=.
+    valid_child = validate.main([*runs.args["child"], f"registry={runs.registry}"])
+    assert valid_child["artifact_sha256"] == runs.candidates["child"]["preflight_sha256"]
+    assert (
+        valid_child["training_config"]["load_checkpoint_path"]
+        == runs.candidates["base"]["state_path"]
+    )
+
     # Existing explicit log_path with changed hyperparameter must fail parity check.
     bad_out = tmp_path / "mismatch.json"
     with pytest.raises(ValueError, match="different or missing provenance"):
@@ -358,10 +438,12 @@ def test_validate_checks_explicit_log_path_preflight_and_ignores_default_log_dir
         )
     assert not bad_out.exists()
 
-    # Without explicit log_path=, validate does not resume from any old default log directory.
+    # Without explicit log_path=, validate ignores the populated default log directory
+    # and resolves child from the explicitly forwarded registry=.
     no_log_args = [arg for arg in runs.args["next"] if not arg.startswith("log_path=")]
     report = validate.main([*no_log_args, f"registry={runs.registry}"])
     assert report["training_config"]["load_checkpoint_path"] == runs.candidates["child"]["state_path"]
+    assert not unused_registry.exists()
 
 
 def test_score_dry_run_validates_final_before_claim_without_tinker_or_output(
@@ -505,3 +587,32 @@ def test_score_dry_run_validates_final_before_claim_without_tinker_or_output(
                 "dry_run=true",
             ]
         )
+
+
+def test_unknown_legacy_warm_start_is_rejected_before_registration(
+    verified_export, qwen_tokenizer
+):
+    from ama_training.preflight import run_preflight
+    from ama_training.registry import resolve_parent
+
+    root = verified_export
+    make_split(root / "dataset-manifest.json", root / "split-manifest.json")
+    config = (
+        train.build_blueprint("qwen3.5-4b", "tinker://legacy/weights/final")
+        .apply(
+            {
+                "dataset_builder.file_path": str(root / "ama-traces-qwen.jsonl"),
+                "dataset_builder.manifest_path": str(root / "prompt-manifest.json"),
+                "dataset_builder.dataset_manifest_path": str(root / "dataset-manifest.json"),
+                "dataset_builder.split_manifest_path": str(root / "split-manifest.json"),
+            }
+        )
+        .make()
+    )
+    preflight = run_preflight(config)
+    with pytest.raises(ValueError, match="verified candidate"):
+        resolve_parent(
+            "tinker://legacy/weights/final", "qwen3.5-4b", preflight, {"candidates": {}}
+        )
+    with pytest.raises(ValueError, match="actual training configuration"):
+        resolve_parent(None, "qwen3.5-4b", preflight, {"candidates": {}})

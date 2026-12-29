@@ -360,8 +360,6 @@ def verify_serving(
                 expected_tokens = _local_tokenize(Path(template), local_tokenizer)
         elif tokenizer is not None:
             expected_tokens = _local_tokenize(Path(template), tokenizer)
-        elif isinstance(parity.get("expected_tokens"), list):
-            expected_tokens = parity["expected_tokens"]
         else:
             raise _VerificationError(
                 "live_tokenize_failed", "local expected tokens unavailable for /tokenize parity"
