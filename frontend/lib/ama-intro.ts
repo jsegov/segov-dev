@@ -1,6 +1,8 @@
 import type { CareerEntry, SiteContent } from '@/lib/content'
 
 export const PUBLIC_GITHUB_PROFILE_URL = 'https://github.com/jsegov'
+export const PUBLIC_LINKEDIN_PROFILE_URL = 'https://www.linkedin.com/in/jonathansegovia/'
+export const PUBLIC_X_PROFILE_URL = 'https://x.com/jonsegov'
 
 export interface AmaIntroStarter {
   command: `/${string}`

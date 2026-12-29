@@ -17,7 +17,7 @@ beforeEach(() => {
 afterEach(cleanup)
 
 describe('navigation', () => {
-  it('renders Blog, external GitHub link, and active ~/segov/:$ home link without a redundant Home item on /', () => {
+  it('renders Blog, external GitHub/LinkedIn/X links, and active ~/segov/:$ home link without a redundant Home item on /', () => {
     render(<Navbar />)
 
     const brand = screen.getByRole('link', { name: '~/segov/:$' })
@@ -32,6 +32,16 @@ describe('navigation', () => {
     expect(github).toHaveAttribute('href', 'https://github.com/jsegov')
     expect(github).toHaveAttribute('target', '_blank')
     expect(github).toHaveAttribute('rel', 'noopener noreferrer')
+
+    const linkedin = screen.getByRole('link', { name: 'LinkedIn' })
+    expect(linkedin).toHaveAttribute('href', 'https://www.linkedin.com/in/jonathansegovia/')
+    expect(linkedin).toHaveAttribute('target', '_blank')
+    expect(linkedin).toHaveAttribute('rel', 'noopener noreferrer')
+
+    const xProfile = screen.getByRole('link', { name: 'X' })
+    expect(xProfile).toHaveAttribute('href', 'https://x.com/jonsegov')
+    expect(xProfile).toHaveAttribute('target', '_blank')
+    expect(xProfile).toHaveAttribute('rel', 'noopener noreferrer')
 
     expect(screen.queryByRole('link', { name: 'Home' })).not.toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Career' })).not.toBeInTheDocument()
@@ -49,7 +59,7 @@ describe('navigation', () => {
     expect(onNewChat).toHaveBeenCalledTimes(1)
   })
 
-  it('exposes mobile drawer expanded state, lists Blog/GitHub, and restores focus on Escape', () => {
+  it('exposes mobile drawer expanded state, lists Blog/GitHub/LinkedIn/X, and restores focus on Escape', () => {
     render(<Navbar />)
     const toggle = screen.getByRole('button', { name: 'Toggle navigation' })
     expect(toggle).toHaveAttribute('aria-expanded', 'false')
@@ -66,6 +76,16 @@ describe('navigation', () => {
     expect(mobileGithub).toHaveAttribute('href', 'https://github.com/jsegov')
     expect(mobileGithub).toHaveAttribute('target', '_blank')
     expect(mobileGithub).toHaveAttribute('rel', 'noopener noreferrer')
+
+    const mobileLinkedin = within(menu).getByRole('link', { name: 'LinkedIn' })
+    expect(mobileLinkedin).toHaveAttribute('href', 'https://www.linkedin.com/in/jonathansegovia/')
+    expect(mobileLinkedin).toHaveAttribute('target', '_blank')
+    expect(mobileLinkedin).toHaveAttribute('rel', 'noopener noreferrer')
+
+    const mobileX = within(menu).getByRole('link', { name: 'X' })
+    expect(mobileX).toHaveAttribute('href', 'https://x.com/jonsegov')
+    expect(mobileX).toHaveAttribute('target', '_blank')
+    expect(mobileX).toHaveAttribute('rel', 'noopener noreferrer')
 
     mobileBlog.focus()
     fireEvent.keyDown(mobileBlog, { key: 'Escape' })

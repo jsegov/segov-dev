@@ -2,13 +2,23 @@
 
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
-import { Github, Menu, Plus, X } from 'lucide-react'
+import { Github, Linkedin, Menu, Plus, X } from 'lucide-react'
 import React, { useId, useRef, useState } from 'react'
 import { ThemeToggle } from '@/components/theme-toggle'
-
-const GITHUB_PROFILE_URL = 'https://github.com/jsegov'
+import { XIcon } from '@/components/x-icon'
+import {
+  PUBLIC_GITHUB_PROFILE_URL,
+  PUBLIC_LINKEDIN_PROFILE_URL,
+  PUBLIC_X_PROFILE_URL,
+} from '@/lib/ama-intro'
 
 const navItems = [{ name: 'Blog', path: '/blog' }]
+
+const socialLinks = [
+  { name: 'GitHub', href: PUBLIC_GITHUB_PROFILE_URL, icon: Github },
+  { name: 'LinkedIn', href: PUBLIC_LINKEDIN_PROFILE_URL, icon: Linkedin },
+  { name: 'X', href: PUBLIC_X_PROFILE_URL, icon: XIcon },
+] as const
 
 export interface NavbarProps {
   onNewChat?: () => void
@@ -69,15 +79,24 @@ export function Navbar({ onNewChat }: NavbarProps = {}) {
                 </Link>
               )
             })}
-            <a
-              href={GITHUB_PROFILE_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              aria-label="GitHub"
-              className="nav-link inline-flex items-center text-muted-foreground hover:text-foreground"
-            >
-              <Github className="h-4 w-4" aria-hidden="true" />
-            </a>
+            <div className="flex items-center gap-3.5">
+              {socialLinks.map((social) => {
+                const Icon = social.icon
+                return (
+                  <a
+                    key={social.name}
+                    href={social.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    aria-label={social.name}
+                    title={social.name}
+                    className="nav-link inline-flex items-center text-muted-foreground hover:text-foreground"
+                  >
+                    <Icon className="h-4 w-4" aria-hidden="true" />
+                  </a>
+                )
+              })}
+            </div>
           </div>
 
           {onNewChat && (
@@ -133,16 +152,22 @@ export function Navbar({ onNewChat }: NavbarProps = {}) {
                 </Link>
               )
             })}
-            <a
-              href={GITHUB_PROFILE_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="nav-link inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground"
-              onClick={() => setIsMenuOpen(false)}
-            >
-              <Github className="h-4 w-4" aria-hidden="true" />
-              <span>GitHub</span>
-            </a>
+            {socialLinks.map((social) => {
+              const Icon = social.icon
+              return (
+                <a
+                  key={social.name}
+                  href={social.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="nav-link inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground"
+                  onClick={() => setIsMenuOpen(false)}
+                >
+                  <Icon className="h-4 w-4" aria-hidden="true" />
+                  <span>{social.name}</span>
+                </a>
+              )
+            })}
           </div>
         </div>
       )}
