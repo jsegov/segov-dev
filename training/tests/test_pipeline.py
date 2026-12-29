@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 import pytest
 
-from ama_training.provenance import digest, verify_dataset, jsonl
+from ama_training.provenance import digest, file_hash, jsonl, read, verify_dataset
 from ama_training.split import make_split, verify_split
 from ama_training.train import build_blueprint
 from ama_training.preflight import run_preflight
@@ -96,8 +96,6 @@ def test_all_row_preflight_and_actual_overrides(verified_export):
         )
     with pytest.raises(ValueError, match="truncation forbidden"):
         run_preflight(config_for(root, **{"dataset_builder.common_config.max_length": 2}))
-    with pytest.raises(ValueError, match="unverified"):
-        run_preflight(config_for(root, **{"dataset_builder.allow_unverified_fixture": True}))
 
 
 def test_registration_never_promotes_or_invents_sampler(verified_export, tmp_path):
@@ -268,11 +266,26 @@ def test_smoke_tool_fixtures_and_assessments():
 
 def test_model_artifact_hashes_actual_files(tmp_path):
     (tmp_path / "model.safetensors").write_bytes(b"synthetic weights")
+    (tmp_path / "config.json").write_text("{}")
     manifest = artifact_manifest(
         tmp_path, "qwen3.5-4b", "tinker://r/sampler_weights/1", "candidate", True
     )
     assert manifest["format"] == "merged"
-    assert "model.safetensors" in manifest["files"]
+    assert manifest["files"] == {
+        "config.json": file_hash(tmp_path / "config.json"),
+        "model.safetensors": file_hash(tmp_path / "model.safetensors"),
+    }
+    assert "artifact-manifest.json" not in manifest["files"]
+    assert read(tmp_path / "artifact-manifest.json", "ama_model_artifact") == manifest
+
+    no_weights = tmp_path / "no-weights"
+    no_weights.mkdir()
+    (no_weights / "config.json").write_text("{}")
+    with pytest.raises(ValueError, match="no model weights"):
+        artifact_manifest(
+            no_weights, "qwen3.5-4b", "tinker://r/sampler_weights/1", "candidate", True
+        )
+    assert not (no_weights / "artifact-manifest.json").exists()
 
 
 def test_smoke_runs_every_prompt_version_with_matching_tool_results(

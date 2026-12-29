@@ -11,26 +11,8 @@ from ama_training.template_parity import _first_token_mismatch, check_template_p
 TEMPLATE = Path(__file__).parents[1] / "deploy" / "chat_template_parity.jinja"
 
 
-@pytest.fixture(scope="module")
-def tokenizer():
-    from huggingface_hub import snapshot_download
-    from huggingface_hub.errors import LocalEntryNotFoundError
-    from transformers import AutoTokenizer
-
-    try:
-        cached = snapshot_download("Qwen/Qwen3.5-4B", local_files_only=True)
-    except LocalEntryNotFoundError:
-        pytest.fail(
-            "Required Qwen3.5 tokenizer is unavailable. Run the documented tokenizer setup before offline tests.",
-            pytrace=False,
-        )
-    # Resolve the local path first: some Transformers versions inspect remote
-    # model metadata despite local_files_only=True when passed a model ID.
-    return AutoTokenizer.from_pretrained(cached, local_files_only=True)
-
-
-def test_reports_exact_token_mismatch_even_when_rendered_bytes_match(tokenizer):
-    report = check_template_parity(TEMPLATE, tokenizer)
+def test_reports_exact_token_mismatch_even_when_rendered_bytes_match(qwen_tokenizer):
+    report = check_template_parity(TEMPLATE, qwen_tokenizer)
     by_id = {case["id"]: case for case in report["cases"]}
     assert set(by_id) == {
         "single_user",
@@ -56,13 +38,13 @@ def test_reports_exact_token_mismatch_even_when_rendered_bytes_match(tokenizer):
     assert report["passed"] is False
     assert report["template_sha256"] == hashlib.sha256(TEMPLATE.read_bytes()).hexdigest()
     assert len(report["fixture_sha256"]) == 64
-    assert report == check_template_parity(TEMPLATE, tokenizer)
+    assert report == check_template_parity(TEMPLATE, qwen_tokenizer)
 
 
-def test_modified_template_fails_and_is_bound_to_report(tokenizer, tmp_path):
+def test_modified_template_fails_and_is_bound_to_report(qwen_tokenizer, tmp_path):
     changed = tmp_path / "changed.jinja"
     changed.write_text(TEMPLATE.read_text() + "\nSYNTHETIC_TEMPLATE_DRIFT", encoding="utf-8")
-    report = check_template_parity(changed, tokenizer)
+    report = check_template_parity(changed, qwen_tokenizer)
     assert not report["passed"]
     assert all(not case["byte_equal"] for case in report["cases"])
     assert report["template_sha256"] == hashlib.sha256(changed.read_bytes()).hexdigest()

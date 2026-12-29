@@ -67,7 +67,6 @@ import modal
 try:
     from ama_training.serving_identity import (
         MAX_CONCURRENT_INPUTS,
-        MAX_MODEL_LEN,
         VLLM_VERSION,
         base_server_config,
         build_server_command,
@@ -75,7 +74,6 @@ try:
     )
 except ModuleNotFoundError:
     VLLM_VERSION = "0.21.0"
-    MAX_MODEL_LEN = 32768
     MAX_CONCURRENT_INPUTS = 8
     base_server_config = None
     build_server_command = None
@@ -257,8 +255,6 @@ def bake_vllm_caches(
     *,
     server_config: dict | None = None,
     serve_command: list[str] | None = None,
-    max_model_len: int | None = None,
-    max_concurrent_inputs: int | None = None,
 ) -> None:
     """Pre-compile vLLM torch.compile, Inductor, and Triton caches into the image."""
     model_config_path = os.path.join(MERGED_MODEL_DIR, "config.json")
@@ -292,21 +288,8 @@ def bake_vllm_caches(
                 "bake_vllm_caches requires serve_command when ama_training.serving_identity is unavailable"
             )
         effective_config = (
-            dict(server_config)
-            if server_config is not None
-            else base_server_config(
-                max_model_len=MAX_MODEL_LEN if max_model_len is None else max_model_len,
-                max_num_seqs=(
-                    MAX_CONCURRENT_INPUTS
-                    if max_concurrent_inputs is None
-                    else max_concurrent_inputs
-                ),
-            )
+            dict(server_config) if server_config is not None else base_server_config()
         )
-        if max_model_len is not None:
-            effective_config["max_model_len"] = max_model_len
-        if max_concurrent_inputs is not None:
-            effective_config["max_num_seqs"] = max_concurrent_inputs
         command = build_vllm_serve_args(
             effective_config,
             MERGED_MODEL_DIR,
@@ -449,7 +432,7 @@ def _wait_for_serving_ready(process: subprocess.Popen, timeout_s: float) -> None
             with urllib.request.urlopen(f"{VLLM_BASE}/health", timeout=5) as resp:
                 if resp.status != 200:
                     raise RuntimeError(f"vLLM health returned HTTP {resp.status}")
-            body = _post(
+            _post(
                 "/v1/chat/completions",
                 {
                     "model": SERVED_NAME,
@@ -460,8 +443,6 @@ def _wait_for_serving_ready(process: subprocess.Popen, timeout_s: float) -> None
                 },
                 timeout=30,
             )
-            if isinstance(body, (bytes, bytearray)) and not body.strip():
-                raise RuntimeError("vLLM readiness completion returned an empty response body")
             return
         except urllib.error.HTTPError as error:
             if 400 <= error.code < 500:

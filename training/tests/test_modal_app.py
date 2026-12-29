@@ -56,23 +56,48 @@ class HealthyResponse:
 
 
 def test_readiness_advances_from_awake_state_to_health_and_generation(monkeypatch):
+    import io
+    import json
+
+    class FakeResp(io.BytesIO):
+        def __init__(self, body: bytes, status: int = 200):
+            super().__init__(body)
+            self.status = status
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            self.close()
+
+    visited = []
     completion_calls = []
-    monkeypatch.setattr(modal_app, "_get_json", lambda path, timeout: {"is_sleeping": False})
-    monkeypatch.setattr(
-        modal_app.urllib.request,
-        "urlopen",
-        lambda url, timeout: HealthyResponse(),
-    )
-    monkeypatch.setattr(
-        modal_app,
-        "_post",
-        lambda path, payload, timeout: completion_calls.append(
-            {"path": path, "payload": payload, "timeout": timeout}
-        ),
-    )
+
+    def fake_urlopen(request_or_url, timeout):
+        if isinstance(request_or_url, str):
+            path = request_or_url.removeprefix(modal_app.VLLM_BASE)
+            visited.append(path)
+            if path == "/is_sleeping":
+                return FakeResp(b'{"is_sleeping": false}')
+            if path == "/health":
+                return FakeResp(b"", status=200)
+            raise AssertionError(f"unexpected GET {request_or_url}")
+        path = request_or_url.full_url.removeprefix(modal_app.VLLM_BASE)
+        visited.append(path)
+        completion_calls.append(
+            {
+                "path": path,
+                "payload": json.loads(request_or_url.data),
+                "timeout": timeout,
+            }
+        )
+        return FakeResp(b'{"choices": [{"message": {"content": "ok"}}]}')
+
+    monkeypatch.setattr(modal_app.urllib.request, "urlopen", fake_urlopen)
 
     modal_app._wait_for_serving_ready(RunningProcess(), timeout_s=1)
 
+    assert visited == ["/is_sleeping", "/health", "/v1/chat/completions"]
     assert completion_calls == [
         {
             "path": "/v1/chat/completions",

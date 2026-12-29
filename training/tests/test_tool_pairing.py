@@ -1,4 +1,5 @@
 from copy import deepcopy
+import json
 
 import pytest
 
@@ -39,22 +40,22 @@ def test_parallel_calls_pair_with_exact_historical_names_and_ids():
 
 
 @pytest.mark.parametrize(
-    "mutation",
+    "mutation,expected_exc,expected_match",
     [
-        "missing",
-        "duplicate",
-        "wrong_id",
-        "wrong_name",
-        "reordered",
-        "unknown_tool",
-        "duplicate_call_id",
-        "invalid_json",
-        "array_arguments",
-        "unfinished",
-        "system",
+        ("missing", ValueError, "missing tool results"),
+        ("duplicate", ValueError, "pair once in declared call order"),
+        ("wrong_id", ValueError, "pair once in declared call order"),
+        ("wrong_name", ValueError, "name/content differs"),
+        ("reordered", ValueError, "pair once in declared call order"),
+        ("unknown_tool", ValueError, "absent from its historical prompt"),
+        ("duplicate_call_id", ValueError, "unique nonempty function IDs"),
+        ("invalid_json", json.JSONDecodeError, None),
+        ("array_arguments", ValueError, "JSON object"),
+        ("unfinished", ValueError, "completed assistant answer"),
+        ("system", ValueError, "historical prompt manifest"),
     ],
 )
-def test_malformed_tool_history_fails_before_rendering(mutation):
+def test_malformed_tool_history_fails_before_rendering(mutation, expected_exc, expected_match):
     messages = deepcopy(conversation())
     if mutation == "missing":
         del messages[3]
@@ -78,5 +79,5 @@ def test_malformed_tool_history_fails_before_rendering(mutation):
         messages.pop()
     elif mutation == "system":
         messages.insert(0, {"role": "system", "content": "Substitute prompt."})
-    with pytest.raises(ValueError):
+    with pytest.raises(expected_exc, match=expected_match):
         validate_tool_pairing(messages, TOOLS)

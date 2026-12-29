@@ -1,12 +1,16 @@
-"""Portable synthetic-only exporter fixture, constructed offline by the real JS builder."""
+"""Shared offline training test fixtures (session-cached synthetic export and tokenizers)."""
+
 import json
 from pathlib import Path
+import shutil
 import subprocess
+
 import pytest
 
 
-@pytest.fixture
-def verified_export(tmp_path):
+@pytest.fixture(scope="session")
+def _verified_export_template(tmp_path_factory):
+    root = tmp_path_factory.mktemp("verified-export-template")
     exporter = Path(__file__).resolve().parents[1] / "export" / "export-traces.mjs"
     script = """
 import {writeSnapshot,buildDataset,digest} from EXPORTER
@@ -25,9 +29,56 @@ buildDataset({snapshotDir:dir+'/snapshot',reviewsPath:dir+'/reviews.json',policy
         "EXPORTER", json.dumps(exporter.as_uri())
     )
     subprocess.run(
-        ["node", "--input-type=module", "-e", script, str(tmp_path)],
+        ["node", "--input-type=module", "-e", script, str(root)],
         check=True,
         capture_output=True,
         text=True,
     )
-    return tmp_path / "dataset"
+    return root / "dataset"
+
+
+@pytest.fixture
+def verified_export(tmp_path, _verified_export_template):
+    dest = tmp_path / "dataset"
+    shutil.copytree(_verified_export_template, dest)
+    return dest
+
+
+@pytest.fixture(scope="session")
+def qwen_tokenizer():
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+    from tinker_cookbook.tokenizer_utils import register_tokenizer, unregister_tokenizer
+    from transformers import AutoTokenizer
+
+    try:
+        cached = snapshot_download("Qwen/Qwen3.5-4B", local_files_only=True)
+    except LocalEntryNotFoundError:
+        pytest.fail(
+            "Required Qwen3.5 tokenizer is unavailable. Run the documented tokenizer setup before offline tests.",
+            pytrace=False,
+        )
+    # Resolve the local path first: some Transformers versions inspect remote
+    # model metadata despite local_files_only=True when passed a model ID.
+    tokenizer = AutoTokenizer.from_pretrained(cached, local_files_only=True)
+    register_tokenizer("Qwen/Qwen3.5-4B", lambda: tokenizer)
+    try:
+        yield tokenizer
+    finally:
+        unregister_tokenizer("Qwen/Qwen3.5-4B")
+
+
+@pytest.fixture(scope="session")
+def inkling_tokenizer():
+    from tinker_cookbook.tokenizer_utils import (
+        get_tokenizer,
+        register_tokenizer,
+        unregister_tokenizer,
+    )
+
+    tokenizer = get_tokenizer("thinkingmachines/Inkling-Small")
+    register_tokenizer("thinkingmachines/Inkling-Small", lambda: tokenizer)
+    try:
+        yield tokenizer
+    finally:
+        unregister_tokenizer("thinkingmachines/Inkling-Small")

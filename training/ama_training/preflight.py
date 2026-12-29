@@ -28,8 +28,6 @@ def training_config(config):
 
 def run_preflight(config, output=None):
     builder = config.dataset_builder
-    if builder.allow_unverified_fixture:
-        raise ValueError("unverified fixtures cannot pass training preflight")
     if (
         config.model_name != builder.common_config.model_name_for_tokenizer
         or config.renderer_name != builder.common_config.renderer_name

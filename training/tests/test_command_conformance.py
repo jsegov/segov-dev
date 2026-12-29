@@ -1,13 +1,14 @@
 """Offline CLI contracts: explicit prompt selection and full validation with previews."""
 import asyncio
 import json
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from ama_training import sample, validate
+from ama_training import sample, train, validate
+from ama_training.dataset import AmaTraceDatasetBuilder
+from ama_training.split import make_split
 
 
 def smoke_setup(monkeypatch, versions=("v1", "v2")):
@@ -123,122 +124,113 @@ def test_manifest_ambiguity_is_explicit_even_if_candidate_uses_only_one_version(
     assert list(sample.select_prompt_versions(manifest, ["v1"], "all")) == ["v1"]
 
 
-def test_sample_cli_separates_prompt_selection_from_training_overrides(monkeypatch):
-    config = object()
-    resolve = Mock(return_value=("preset", config))
-    calls = []
-
-    async def run(*args, **kwargs):
-        calls.append((args, kwargs))
-
-    monkeypatch.setattr(sample, "resolve_config", resolve)
-    monkeypatch.setattr(sample, "run", run)
-    sample.main(["candidate=id", "output=report.json", "prompt_version=all", "preset=qwen3.5-4b"])
-    resolve.assert_called_once_with(
-        ["preset=qwen3.5-4b"], candidate_id="id", registry_path=sample.DEFAULT_REGISTRY
-    )
-    assert calls == [
-        (
-            ("id", config, "report.json"),
-            {"prompt_version": "all", "registry_path": sample.DEFAULT_REGISTRY},
-        )
+def _validate_args(verified_export, tmp_path, monkeypatch):
+    root = verified_export
+    make_split(root / "dataset-manifest.json", root / "split-manifest.json")
+    monkeypatch.setattr(train, "TRAINING_DIR", tmp_path)
+    monkeypatch.setattr(train, "CHECKPOINT_REGISTRY", tmp_path / "registry.json")
+    return [
+        "preset=qwen3.5-4b",
+        f"dataset_builder.file_path={root / 'ama-traces-qwen.jsonl'}",
+        f"dataset_builder.manifest_path={root / 'prompt-manifest.json'}",
+        f"dataset_builder.dataset_manifest_path={root / 'dataset-manifest.json'}",
+        f"dataset_builder.split_manifest_path={root / 'split-manifest.json'}",
     ]
 
 
-def validation_setup(monkeypatch, invalid_last=False):
-    rows = [
-        (
-            {"system_prompt_version": "v1", "messages": [{"content": f"PRIVATE_MESSAGE_{i}"}]},
-            "final" if i == 0 else "selection" if i == 1 else "train",
-            [{"role": "user", "content": f"PRIVATE_MESSAGE_{i}"}],
-        )
-        for i in range(6)
-    ]
-    preview_read = Mock(return_value=rows)
-    builder = SimpleNamespace(conversations_with_metadata=preview_read)
-    config = SimpleNamespace(
-        dataset_builder=builder,
-        load_checkpoint_path=None,
-        log_path="/tmp/nonexistent-ama-validate-log",
-    )
-    resolve = Mock(return_value=("preset", config))
-    checked = []
-    report = {
-        "validated_rows": 6,
-        "rendered_rows": 5,
-        "counts": {"train": 4, "selection": 1, "final": 1},
-        "max_tokens": 17,
-        "training_config": {"load_checkpoint_path": None},
-        "artifact_sha256": "a" * 64,
-    }
-
-    def preflight(actual_config):
-        assert actual_config is config
-        for index, _ in enumerate(rows):
-            checked.append(index)
-            if invalid_last and index == len(rows) - 1:
-                raise ValueError("invalid final row in full preflight")
-        return report
-
-    monkeypatch.setattr(validate, "resolve_config", resolve)
-    monkeypatch.setattr(validate, "run_preflight", preflight)
-    monkeypatch.setattr(validate, "load_registry", lambda *_: {"candidates": {}})
-    return resolve, preview_read, checked, report
-
-
-def test_preview_limit_does_not_reduce_full_validation_or_saved_evidence(
-    monkeypatch, tmp_path, capsys
-):
-    resolve, preview_read, checked, expected = validation_setup(monkeypatch)
-    output = tmp_path / "preflight.json"
-    report = validate.main(["preset=qwen3.5-4b", "limit=1", f"output={output}"])
-    assert checked == list(range(6))
-    assert report == expected == json.loads(output.read_text())
-    resolve.assert_called_once_with(
-        ["preset=qwen3.5-4b"],
-        registry_path=validate.train_module.CHECKPOINT_REGISTRY,
-        resume=False,
-    )
-    preview_read.assert_called_once()
-    stdout = capsys.readouterr().out
-    previews = [
+def _parse_previews(stdout):
+    return [
         json.loads(line.removeprefix("Preview: "))
         for line in stdout.splitlines()
         if line.startswith("Preview: ")
     ]
-    assert len(previews) == 1 and previews[0]["partition"] == "selection"
-    assert "PRIVATE_MESSAGE" not in stdout
-    assert "Validated 6 rows" in stdout
 
 
-def test_validate_passes_resume_true_only_for_explicit_log_path_and_forwards_registry(
-    monkeypatch, tmp_path
+def test_preview_limit_does_not_reduce_full_validation_or_saved_evidence(
+    verified_export, qwen_tokenizer, monkeypatch, tmp_path, capsys
 ):
-    resolve, _, _, _ = validation_setup(monkeypatch)
-    reg = str(tmp_path / "reg.json")
-    log_dir = str(tmp_path / "run-logs")
-    validate.main(["preset=qwen3.5-4b", f"registry={reg}", f"log_path={log_dir}"])
-    resolve.assert_called_once_with(
-        ["preset=qwen3.5-4b", f"log_path={log_dir}"], registry_path=reg, resume=True
-    )
+    args = _validate_args(verified_export, tmp_path, monkeypatch)
+    output = tmp_path / "preflight.json"
+    report = validate.main([*args, "limit=1", f"output={output}"])
+    assert report["validated_rows"] == 20
+    assert report["rendered_rows"] == 18
+    assert report["counts"] == {"train": 16, "selection": 2, "final": 2}
+    assert report == json.loads(output.read_text())
+    stdout = capsys.readouterr().out
+    previews = _parse_previews(stdout)
+    assert len(previews) == 1
+    assert previews[0]["partition"] != "final"
+    assert "Synthetic question" not in stdout and "Synthetic reply" not in stdout
+    assert "Validated 20 rows, rendered 18 train/selection rows" in stdout
+
+    # Requesting more previews than non-final rows guarantees validate.preview_metadata
+    # skips every final-partition row regardless of hash partition ordering.
+    report_all = validate.main([*args, "limit=20"])
+    assert report_all["artifact_sha256"] == report["artifact_sha256"]
+    stdout_all = capsys.readouterr().out
+    all_previews = _parse_previews(stdout_all)
+    assert len(all_previews) == 18
+    assert all(preview["partition"] != "final" for preview in all_previews)
+    assert "Synthetic question" not in stdout_all and "Synthetic reply" not in stdout_all
 
 
-def test_validation_rejects_errors_beyond_the_preview_limit(monkeypatch, capsys):
-    _, preview_read, checked, _ = validation_setup(monkeypatch, invalid_last=True)
-    with pytest.raises(ValueError, match="invalid final row"):
-        validate.main(["limit=1"])
-    assert checked == list(range(6))
-    preview_read.assert_not_called()
+def test_validation_rejects_errors_beyond_the_preview_limit(
+    verified_export, qwen_tokenizer, monkeypatch, tmp_path, capsys
+):
+    args = _validate_args(verified_export, tmp_path, monkeypatch)
+    _, config = train.resolve_config(args, registry_path=tmp_path / "registry.json")
+    non_final_lengths = [
+        config.dataset_builder.render(conversation)[0].length
+        for _, partition, conversation in config.dataset_builder.conversations_with_metadata()
+        if partition != "final"
+    ]
+    first_length = non_final_lengths[0]
+    assert max(non_final_lengths[1:]) > first_length
+
+    preview_calls = 0
+    real_preview = validate.preview_metadata
+
+    def spy_preview(builder, limit):
+        nonlocal preview_calls
+        preview_calls += 1
+        return real_preview(builder, limit)
+
+    monkeypatch.setattr(validate, "preview_metadata", spy_preview)
+    output = tmp_path / "failed-preflight.json"
+    with pytest.raises(ValueError, match="exceeds max_length; truncation forbidden"):
+        validate.main(
+            [
+                *args,
+                "limit=1",
+                f"dataset_builder.common_config.max_length={first_length}",
+                f"output={output}",
+            ]
+        )
+    assert preview_calls == 0
+    assert not output.exists()
     assert "Preview:" not in capsys.readouterr().out
 
 
-def test_validation_default_prints_no_example_text_or_preview(monkeypatch, capsys):
-    _, preview_read, checked, _ = validation_setup(monkeypatch)
-    validate.main([])
-    assert checked == list(range(6))
-    preview_read.assert_not_called()
+def test_validation_default_prints_no_example_text_or_preview(
+    verified_export, qwen_tokenizer, monkeypatch, tmp_path, capsys
+):
+    args = _validate_args(verified_export, tmp_path, monkeypatch)
+    read_calls = 0
+    real_read = AmaTraceDatasetBuilder.conversations_with_metadata
+
+    def spy_read(self):
+        nonlocal read_calls
+        read_calls += 1
+        return real_read(self)
+
+    monkeypatch.setattr(AmaTraceDatasetBuilder, "conversations_with_metadata", spy_read)
+    report = validate.main(args)
+    assert report["validated_rows"] == 20
+    assert report["rendered_rows"] == 18
+    assert read_calls == 1
     stdout = capsys.readouterr().out
-    assert "Preview:" not in stdout and "PRIVATE_MESSAGE" not in stdout
+    assert "Preview:" not in stdout
+    assert "Synthetic question" not in stdout and "Synthetic reply" not in stdout
 
 
 @pytest.mark.parametrize("value", ["-1", "101", "1.5", "NaN", "", "1e2"])

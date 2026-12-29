@@ -1,9 +1,11 @@
 """Dataset-builder tests. These run real renderers/tokenizers (no Tinker API
-key needed): the Qwen tests download the HF tokenizer on first run; the tml_v0
-tests exercise the tml_renderers package installed via the inkling extra.
+key needed): the Qwen tests use the cached HF tokenizer; the tml_v0 tests
+exercise the tml_renderers package installed via the inkling extra.
 """
 
 import json
+from pathlib import Path
+import subprocess
 
 import pytest
 from tinker_cookbook.renderers import ToolCall, TrainOnWhat
@@ -14,6 +16,7 @@ from ama_training.dataset import (
     InMemorySupervisedDataset,
     convert_message,
 )
+from ama_training.split import make_split
 
 VERSION = "testversion"
 
@@ -37,10 +40,10 @@ MANIFEST = {
 }
 
 TOOL_ROW = {
-    "conversation_id": "c1",
+    "conversation_id": "synth-00",
     "turn": 1,
     "system_prompt_version": VERSION,
-    "model": "test",
+    "model": "teacher",
     "messages": [
         {"role": "user", "content": "USERQUESTIONALPHA what did you build?"},
         {
@@ -67,33 +70,164 @@ TOOL_ROW = {
     ],
 }
 
-MULTITURN_ROW = {
-    "conversation_id": "c2",
-    "turns": 2,
-    "system_prompt_version": VERSION,
-    "model": "test",
-    "messages": [
-        {"role": "user", "content": "USERQUESTIONALPHA hello?"},
-        {"role": "assistant", "content": "FIRSTREPLYECHO hi."},
-        {"role": "user", "content": "USERFOLLOWUPFOX more?"},
-        {"role": "assistant", "content": "SECONDREPLYGOLF sure."},
-    ],
-}
-
 
 @pytest.fixture(scope="module")
 def export_dir(tmp_path_factory):
-    d = tmp_path_factory.mktemp("export")
-    (d / "prompt-manifest.json").write_text(json.dumps(MANIFEST))
-    (d / "traces.jsonl").write_text(json.dumps(TOOL_ROW) + "\n" + json.dumps(MULTITURN_ROW) + "\n")
-    return d
+    root = tmp_path_factory.mktemp("verified-dataset-export")
+    exporter = Path(__file__).resolve().parents[1] / "export" / "export-traces.mjs"
+    rows = [
+        {
+            "id": "row-00",
+            "conversation_id": "synth-00",
+            "turn": 1,
+            "system_prompt_version": VERSION,
+            "model": "teacher",
+            "response_model": "teacher-v1",
+            "finish_reason": "stop",
+            "input_messages": [
+                {"role": "user", "content": "USERQUESTIONALPHA what did you build?"}
+            ],
+            "response_messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool-call",
+                            "toolCallId": "call_1",
+                            "toolName": "search_work_context",
+                            "input": {"query": "QUERYARGBRAVO"},
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "content": [
+                        {
+                            "type": "tool-result",
+                            "toolCallId": "call_1",
+                            "toolName": "search_work_context",
+                            "output": {"type": "json", "value": {"result": "TOOLRESULTCHARLIE"}},
+                        }
+                    ],
+                },
+                {"role": "assistant", "content": "FINALANSWERDELTA: I built a pipeline."},
+            ],
+            "created_at": "2026-01-01T00:00:00Z",
+        },
+        {
+            "id": "row-01-t1",
+            "conversation_id": "synth-01",
+            "turn": 1,
+            "system_prompt_version": VERSION,
+            "model": "teacher",
+            "response_model": "teacher-v1",
+            "finish_reason": "stop",
+            "input_messages": [{"role": "user", "content": "USERQUESTIONALPHA hello?"}],
+            "response_messages": [{"role": "assistant", "content": "FIRSTREPLYECHO hi."}],
+            "created_at": "2026-01-01T00:00:01Z",
+        },
+        {
+            "id": "row-01-t2",
+            "conversation_id": "synth-01",
+            "turn": 2,
+            "system_prompt_version": VERSION,
+            "model": "teacher",
+            "response_model": "teacher-v1",
+            "finish_reason": "stop",
+            "input_messages": [
+                {"role": "user", "content": "USERQUESTIONALPHA hello?"},
+                {"role": "assistant", "content": "FIRSTREPLYECHO hi."},
+                {"role": "user", "content": "USERFOLLOWUPFOX more?"},
+            ],
+            "response_messages": [{"role": "assistant", "content": "SECONDREPLYGOLF sure."}],
+            "created_at": "2026-01-01T00:00:02Z",
+        },
+        *[
+            {
+                "id": f"row-{index:02d}",
+                "conversation_id": f"synth-{index:02d}",
+                "turn": 1,
+                "system_prompt_version": VERSION,
+                "model": "teacher",
+                "response_model": "teacher-v1",
+                "finish_reason": "stop",
+                "input_messages": [{"role": "user", "content": f"Synthetic question {index}"}],
+                "response_messages": [{"role": "assistant", "content": f"Synthetic reply {index}"}],
+                "created_at": f"2026-01-01T00:00:{index:02d}Z",
+            }
+            for index in range(2, 10)
+        ],
+    ]
+    script = """
+import {writeSnapshot,buildDataset,digest} from EXPORTER
+import fs from 'node:fs'
+const [dir, rowsJson, manifestJson] = process.argv.slice(1)
+const rows = JSON.parse(rowsJson)
+const prompts = JSON.parse(manifestJson)
+writeSnapshot(rows, prompts, dir + '/snapshot')
+const reviews = JSON.parse(fs.readFileSync(dir + '/snapshot/review-manifest.template.json'))
+for (const row of rows) {
+  Object.assign(reviews.rows[row.id], {
+    decision: 'approved',
+    family_id: 'family-' + row.conversation_id,
+    reason: 'Reviewed synthetic dataset row.',
+  })
+}
+const fingerprints = {
+  schema_version: 1,
+  dataset_sha256: 'eval',
+  selection_dataset_sha256: 'selection-suite',
+  final_dataset_sha256: 'final-suite',
+  question_sha256: [],
+  family_ids: [],
+}
+const policy = {
+  schema_version: 1,
+  corpus_class: 'synthetic',
+  allowed_models: ['teacher'],
+  allowed_response_models: ['teacher-v1'],
+  allowed_prompt_versions: Object.keys(prompts),
+  conversation_prefixes: ['synth-'],
+  evaluation_fingerprints_sha256: digest(fingerprints),
+}
+for (const [name, data] of Object.entries({reviews, policy, fingerprints})) {
+  fs.writeFileSync(dir + '/' + name + '.json', JSON.stringify(data))
+}
+buildDataset({
+  snapshotDir: dir + '/snapshot',
+  reviewsPath: dir + '/reviews.json',
+  policyPath: dir + '/policy.json',
+  fingerprintsPath: dir + '/fingerprints.json',
+  outDir: dir + '/dataset',
+})
+""".replace("EXPORTER", json.dumps(exporter.as_uri()))
+    subprocess.run(
+        [
+            "node",
+            "--input-type=module",
+            "-e",
+            script,
+            str(root),
+            json.dumps(rows),
+            json.dumps(MANIFEST),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    dataset = root / "dataset"
+    split = make_split(dataset / "dataset-manifest.json", dataset / "split-manifest.json")
+    assert split["assignments"]["synth-00"] == "train"
+    assert split["assignments"]["synth-01"] == "train"
+    return dataset
 
 
-def make_builder(export_dir, model_name, renderer_name, train_on_what, **kwargs):
+def make_builder(export_dir, filename, model_name, renderer_name, train_on_what, **kwargs):
     return AmaTraceDatasetBuilder(
-        allow_unverified_fixture=True,
-        file_path=str(export_dir / "traces.jsonl"),
+        file_path=str(export_dir / filename),
         manifest_path=str(export_dir / "prompt-manifest.json"),
+        dataset_manifest_path=str(export_dir / "dataset-manifest.json"),
+        split_manifest_path=str(export_dir / "split-manifest.json"),
         common_config=ChatDatasetBuilderCommonConfig(
             model_name_for_tokenizer=model_name,
             renderer_name=renderer_name,
@@ -105,18 +239,26 @@ def make_builder(export_dir, model_name, renderer_name, train_on_what, **kwargs)
     )
 
 
-def decode_regions(builder, conversation, train_on_what):
-    """Return (decoded trained region, decoded full example)."""
-    renderer = builder.renderer
-    model_input, weights = renderer.build_supervised_example(
-        conversation, train_on_what=train_on_what
-    )
+def decode_regions(builder, conversation):
+    """Return (decoded trained region, decoded full example) via AmaTraceDatasetBuilder.render."""
+    model_input, weights = builder.render(conversation)
     tokens = model_input.to_ints()
     flags = weights.tolist()
     assert len(tokens) == len(flags)
     trained = [t for t, w in zip(tokens, flags) if w > 0]
     assert trained, "no trained tokens"
     return builder.tokenizer.decode(trained), builder.tokenizer.decode(tokens)
+
+
+def select_conversations(conversations):
+    return {
+        "tool": next(c for c in conversations if any("tool_calls" in m for m in c)),
+        "plain": next(
+            c
+            for c in conversations
+            if any("SECONDREPLYGOLF" in (m.get("content") or "") for m in c)
+        ),
+    }
 
 
 class TestConvertMessage:
@@ -148,19 +290,23 @@ class TestQwenConstruction:
 
     @pytest.fixture(scope="class")
     @classmethod
-    def builder(cls, export_dir):
-        return make_builder(export_dir, cls.MODEL, cls.RENDERER, TrainOnWhat.LAST_ASSISTANT_TURN)
+    def builder(cls, export_dir, qwen_tokenizer):
+        return make_builder(
+            export_dir,
+            "ama-traces-qwen.jsonl",
+            cls.MODEL,
+            cls.RENDERER,
+            TrainOnWhat.LAST_ASSISTANT_TURN,
+        )
 
     @pytest.fixture(scope="class")
     @classmethod
     def conversations(cls, builder):
         train, test = builder()
-        assert test is None
-        assert len(train.conversations) == 2
-        return {
-            ("tool" if any("tool_calls" in m for m in c) else "plain"): c
-            for c in train.conversations
-        }
+        assert test is not None
+        assert len(test.conversations) == 1
+        assert len(train.conversations) == 9
+        return select_conversations(train.conversations)
 
     def test_prefix_carries_system_prompt_and_tools(self, conversations):
         prefix_message = conversations["tool"][0]
@@ -169,9 +315,7 @@ class TestQwenConstruction:
         assert "search_work_context" in prefix_message["content"]
 
     def test_last_turn_masking(self, builder, conversations):
-        trained, full = decode_regions(
-            builder, conversations["tool"], TrainOnWhat.LAST_ASSISTANT_TURN
-        )
+        trained, full = decode_regions(builder, conversations["tool"])
         # The whole tool loop is one assistant turn: call + final answer train.
         assert "FINALANSWERDELTA" in trained
         assert "QUERYARGBRAVO" in trained
@@ -184,9 +328,7 @@ class TestQwenConstruction:
         assert "TOOLRESULTCHARLIE" in full
 
     def test_multiturn_last_turn_only(self, builder, conversations):
-        trained, _ = decode_regions(
-            builder, conversations["plain"], TrainOnWhat.LAST_ASSISTANT_TURN
-        )
+        trained, _ = decode_regions(builder, conversations["plain"])
         assert "SECONDREPLYGOLF" in trained
         assert "FIRSTREPLYECHO" not in trained
 
@@ -195,11 +337,8 @@ class TestQwenConstruction:
         # build_generation_prompt produces for the same prefix, so the model
         # trains on the distribution it sees at inference.
         conversation = conversations["plain"]
-        renderer = builder.renderer
-        model_input, _ = renderer.build_supervised_example(
-            conversation, train_on_what=TrainOnWhat.LAST_ASSISTANT_TURN
-        )
-        generation = renderer.build_generation_prompt(conversation[:-1])
+        model_input, _ = builder.render(conversation)
+        generation = builder.renderer.build_generation_prompt(conversation[:-1])
         supervised_tokens = model_input.to_ints()
         generation_tokens = generation.to_ints()
         assert supervised_tokens[: len(generation_tokens)] == generation_tokens
@@ -211,26 +350,30 @@ class TestTmlConstruction:
 
     @pytest.fixture(scope="class")
     @classmethod
-    def builder(cls, export_dir):
-        return make_builder(export_dir, cls.MODEL, cls.RENDERER, TrainOnWhat.ALL_ASSISTANT_MESSAGES)
+    def builder(cls, export_dir, inkling_tokenizer):
+        return make_builder(
+            export_dir,
+            "ama-traces-inkling.jsonl",
+            cls.MODEL,
+            cls.RENDERER,
+            TrainOnWhat.ALL_ASSISTANT_MESSAGES,
+        )
 
     @pytest.fixture(scope="class")
     @classmethod
     def conversations(cls, builder):
-        train, _ = builder()
-        return {
-            ("tool" if any("tool_calls" in m for m in c) else "plain"): c
-            for c in train.conversations
-        }
+        train, test = builder()
+        assert test is not None
+        assert len(test.conversations) == 1
+        assert len(train.conversations) == 8
+        return select_conversations(train.conversations)
 
     def test_prefix_uses_tool_declare_role(self, conversations):
         roles = [m["role"] for m in conversations["tool"][:2]]
         assert "tool_declare" in roles
 
     def test_all_assistant_messages_train(self, builder, conversations):
-        trained, full = decode_regions(
-            builder, conversations["plain"], TrainOnWhat.ALL_ASSISTANT_MESSAGES
-        )
+        trained, full = decode_regions(builder, conversations["plain"])
         # Collapsed construction: every assistant message takes loss once.
         assert "FIRSTREPLYECHO" in trained
         assert "SECONDREPLYGOLF" in trained
@@ -239,9 +382,7 @@ class TestTmlConstruction:
         assert "USERQUESTIONALPHA" in full
 
     def test_tool_loop_masks_observations(self, builder, conversations):
-        trained, _ = decode_regions(
-            builder, conversations["tool"], TrainOnWhat.ALL_ASSISTANT_MESSAGES
-        )
+        trained, _ = decode_regions(builder, conversations["tool"])
         assert "FINALANSWERDELTA" in trained
         assert "QUERYARGBRAVO" in trained
         assert "TOOLRESULTCHARLIE" not in trained
@@ -259,27 +400,27 @@ class TestDatasetMechanics:
         assert len(dataset) == 3
         assert dataset.get_batch(2) == conversations[4:]
 
-    def test_set_epoch_deterministic(self, export_dir):
-        builder = make_builder(
-            export_dir,
-            "Qwen/Qwen3.5-4B",
-            "qwen3_5_disable_thinking",
-            TrainOnWhat.LAST_ASSISTANT_TURN,
+    def test_set_epoch_deterministic(self):
+        conversations = [[{"role": "user", "content": f"prompt-{index}"}] for index in range(10)]
+        a = InMemorySupervisedDataset(
+            conversations=conversations,
+            batch_size=10,
+            to_datum=lambda conversation: conversation,
         )
-        a, _ = builder()
-        b, _ = builder()
-        a.set_epoch(seed=3)
-        b.set_epoch(seed=3)
-        assert a._order == b._order
-
-    def test_test_split_holds_out(self, export_dir):
-        builder = make_builder(
-            export_dir,
-            "Qwen/Qwen3.5-4B",
-            "qwen3_5_disable_thinking",
-            TrainOnWhat.LAST_ASSISTANT_TURN,
-            test_size=1,
+        b = InMemorySupervisedDataset(
+            conversations=conversations,
+            batch_size=10,
+            to_datum=lambda conversation: conversation,
         )
-        train, test = builder()
-        assert len(train.conversations) == 1
-        assert len(test.conversations) == 1
+        a.set_epoch(seed=0)
+        b.set_epoch(seed=0)
+        epoch_zero = a.get_batch(0)
+        assert epoch_zero == b.get_batch(0)
+        assert sorted(epoch_zero, key=lambda c: c[0]["content"]) == sorted(
+            conversations, key=lambda c: c[0]["content"]
+        )
+        a.set_epoch(seed=1)
+        b.set_epoch(seed=1)
+        epoch_one = a.get_batch(0)
+        assert epoch_one == b.get_batch(0)
+        assert epoch_one != epoch_zero

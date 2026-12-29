@@ -2,9 +2,21 @@ name: Training CI
 on:
   push:
     branches: [main, master]
-    paths: ['training/**', '.github/workflows/training-ci.yml']
+    paths:
+      - 'training/**'
+      - '.github/workflows/training-ci.yml'
+      - 'frontend/lib/ama-defaults.json'
+      - 'frontend/evals/ama/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
   pull_request:
-    paths: ['training/**', '.github/workflows/training-ci.yml']
+    paths:
+      - 'training/**'
+      - '.github/workflows/training-ci.yml'
+      - 'frontend/lib/ama-defaults.json'
+      - 'frontend/evals/ama/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
 permissions:
   contents: read
 concurrency:

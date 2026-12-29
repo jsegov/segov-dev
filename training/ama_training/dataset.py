@@ -139,7 +139,6 @@ class AmaTraceDatasetBuilder(ChatDatasetBuilder):
             the construction is decided at export time; this builder treats
             every line as one example).
         manifest_path: prompt-manifest.json from the same export.
-        test_size: examples held out for NLL evaluation.
         shuffle_seed: seed for the pre-split shuffle.
         effort: tml_v0 only — thinking-effort injected into the rendered
             example. Must match the effort used at serving time. None uses
@@ -150,9 +149,6 @@ class AmaTraceDatasetBuilder(ChatDatasetBuilder):
     manifest_path: str
     dataset_manifest_path: str | None = None
     split_manifest_path: str | None = None
-    # Only synthetic unit fixtures bypass provenance. The training/preflight entrypoints reject it.
-    allow_unverified_fixture: bool = False
-    test_size: int = 0
     shuffle_seed: int = 0
     effort: float | None = None
 
@@ -160,15 +156,8 @@ class AmaTraceDatasetBuilder(ChatDatasetBuilder):
         rows = jsonl(self.file_path)
         if not rows:
             raise ValueError("empty training construction")
-        if self.allow_unverified_fixture:
-            return [
-                (row, "selection" if index < self.test_size else "train")
-                for index, row in enumerate(rows)
-            ]
-        if not self.dataset_manifest_path or not self.split_manifest_path or self.test_size:
-            raise ValueError(
-                "verified dataset and persisted group split required; example test_size is forbidden"
-            )
+        if not self.dataset_manifest_path or not self.split_manifest_path:
+            raise ValueError("verified dataset and persisted group split required")
         manifest = verify_dataset(self.dataset_manifest_path)
         root = Path(self.dataset_manifest_path).parent.resolve()
         if (

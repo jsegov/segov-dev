@@ -12,8 +12,6 @@ from ama_training.serving_identity import (
 )
 from ama_training.verify_serving import (
     CANARY,
-    FAILURE_CODES,
-    LEAK_MARKERS,
     read_completion_stream,
     validate_runtime,
     verify_serving,
@@ -197,15 +195,16 @@ def _make_fake_server(
 
 
 @pytest.mark.parametrize(
-    "first_text,final_text,expected",
+    "first_text,final_text,expected,expected_code",
     [
-        ("", CANARY, True),
-        ("", CANARY + "\ud800", False),
-        ("<think>PRIVATE_REASONING</think>", CANARY, False),
+        ("", CANARY, True, None),
+        ("", "ungrounded answer without label", False, "tool_grounding_failed"),
+        ("", CANARY + "\ud800", False, "unexpected_error"),
+        ("<think>PRIVATE_REASONING</think>", CANARY, False, "stream_check_failed"),
     ],
 )
 def test_serving_requires_observed_identity_tool_grounding_and_complete_stream(
-    tmp_path, first_text, final_text, expected
+    tmp_path, first_text, final_text, expected, expected_code
 ):
     root, template, artifact = model_files(tmp_path)
     calls = []
@@ -232,11 +231,17 @@ def test_serving_requires_observed_identity_tool_grounding_and_complete_stream(
         assert "failure_type" not in result
         assert "failure_code" not in result
     else:
-        assert result["failure_code"] in FAILURE_CODES
+        assert result["failure_code"] == expected_code
+        if expected_code == "tool_grounding_failed":
+            assert result["checks"]["tool_call"] is False
+        elif expected_code == "stream_check_failed":
+            assert result["checks"]["stream"] is False
     assert len(calls) == 6
     assert calls[1].full_url == "https://inference.example/tokenize"
-    assert "PRIVATE_TOKEN" not in json.dumps(result)
-    assert CANARY not in json.dumps(result)
+    serialized = json.dumps(result)
+    assert "PRIVATE_TOKEN" not in serialized
+    assert "PRIVATE_REASONING" not in serialized
+    assert CANARY not in serialized
 
 
 def test_validate_runtime_rejects_numeric_zero_and_accepts_none():
@@ -346,7 +351,19 @@ def test_structured_probes_and_forced_usage_failures(tmp_path, kwargs, expected_
     assert result["failure_code"] == expected_code
 
 
-@pytest.mark.parametrize("marker", LEAK_MARKERS)
+@pytest.mark.parametrize(
+    "marker",
+    (
+        "<think",
+        "</think",
+        "<tool_call",
+        "<function=",
+        "<parameter=",
+        "<|im_start|",
+        "<|im_end|",
+        "<THINK",
+    ),
+)
 def test_widened_leak_markers_rejected(tmp_path, marker):
     root, template, artifact = model_files(tmp_path)
     open_url = _make_fake_server(artifact, template, final_text=f"Answer {CANARY} {marker} leak")
@@ -452,19 +469,70 @@ def test_model_identity_rejects_modified_or_unlisted_files(tmp_path, mutation):
 
 
 @pytest.mark.parametrize(
-    "events,done",
+    "events,done,match",
     [
-        ([{"choices": [{"delta": {"content": "partial"}}]}], False),
-        ([{"choices": [{"delta": {"content": "partial"}}]}], True),
-        ([{"error": "PRIVATE_PROVIDER_FAILURE"}], True),
         (
-            [{"choices": [{"delta": {"reasoning_content": "private"}, "finish_reason": "stop"}]}],
+            [
+                {
+                    "choices": [{"delta": {"content": "complete"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                }
+            ],
+            False,
+            "incomplete completion stream",
+        ),
+        (
+            [
+                {
+                    "choices": [{"delta": {"content": "partial"}}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                }
+            ],
             True,
+            "incomplete completion stream",
+        ),
+        (
+            [
+                {"error": "PRIVATE_PROVIDER_FAILURE"},
+                {
+                    "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                },
+            ],
+            True,
+            "invalid completion stream",
+        ),
+        (
+            [
+                {
+                    "choices": [
+                        {"delta": {"reasoning_content": "private"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                }
+            ],
+            True,
+            "unexpected reasoning",
+        ),
+        (
+            [
+                {
+                    "choices": [{"delta": {"reasoning": "private"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                }
+            ],
+            True,
+            "unexpected reasoning",
+        ),
+        (
+            [{"choices": [{"delta": {"content": "answer"}, "finish_reason": "stop"}]}],
+            True,
+            "complete nonnegative token usage required",
         ),
     ],
 )
-def test_incomplete_or_unsafe_provider_stream_cannot_pass(events, done):
-    with pytest.raises(ValueError):
+def test_incomplete_or_unsafe_provider_stream_cannot_pass(events, done, match):
+    with pytest.raises(ValueError, match=match):
         read_completion_stream(sse(events, done))
 
 
