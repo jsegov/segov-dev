@@ -134,7 +134,7 @@ export function parseAmaInferenceHeaders(
   return entries.length > 0 ? Object.fromEntries(entries) : undefined
 }
 
-export function parseAmaInferenceBaseUrl(
+function parseAmaInferenceBaseUrl(
   configuredUrl: string | undefined,
   variableName: string,
 ): string | undefined {

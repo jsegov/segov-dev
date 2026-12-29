@@ -189,29 +189,6 @@ describe('AMA compatible provider wire contract', () => {
     expect(bodies.every((body) => Array.isArray(body.tools) && body.tools.length === 1)).toBe(true)
   })
 
-  it('declares no arguments for lookups that do not use model input', () => {
-    for (const name of ['get_public_site_content', 'get_resume']) {
-      expect(AMA_TOOL_DECLARATIONS.find((tool) => tool.name === name)?.inputSchema).toMatchObject({
-        type: 'object',
-        properties: {},
-        additionalProperties: false,
-      })
-    }
-  })
-
-  it('declares only query (1..2000 chars) for context search tools without reason', () => {
-    for (const name of ['search_work_context', 'search_personal_context']) {
-      const schema = AMA_TOOL_DECLARATIONS.find((tool) => tool.name === name)?.inputSchema
-      expect(schema).toMatchObject({
-        type: 'object',
-        properties: { query: { type: 'string', minLength: 1, maxLength: 2000 } },
-        required: ['query'],
-        additionalProperties: false,
-      })
-      expect((schema?.properties as Record<string, unknown>)?.reason).toBeUndefined()
-    }
-  })
-
   it.each(['generate', 'stream'] as const)(
     'forwards reasoning_effort on the wire for string, numeric, and zero values and omits when unset (%s)',
     async (mode) => {

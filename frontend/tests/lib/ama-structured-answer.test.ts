@@ -322,28 +322,6 @@ describe('AMA structured terminal answer', () => {
     expect(model.doStreamCalls).toHaveLength(1)
   })
 
-  it('lets the existing reliability wrapper retry a raw empty completion before decoding', async () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    let generateCalls = 0
-    let streamCalls = 0
-    const rawJson = '{"answer":"Recovered answer"}'
-    const model = new MockLanguageModelV3({
-      doGenerate: async () =>
-        ++generateCalls === 1 ? { ...generated(''), content: [] } : generated(rawJson),
-      doStream: async () => streamResult(++streamCalls === 1 ? [finish] : textChunks([rawJson])),
-    })
-    const answerModel = withAmaStructuredAnswer(withAmaInferenceReliability(model)) as Model
-    const generation = await answerModel.doGenerate(request)
-    expect(generation.content[0]).toMatchObject({ type: 'text', text: 'Recovered answer' })
-    const { stream } = await answerModel.doStream(request)
-    const parts = await convertReadableStreamToArray(stream)
-    expect(textOf(parts)).toBe('Recovered answer')
-    expect(parts.filter((part) => part.type === 'text-start')).toHaveLength(1)
-    expect(model.doGenerateCalls).toHaveLength(2)
-    expect(model.doStreamCalls).toHaveLength(2)
-    expect(model.doStreamCalls.every((call) => call.responseFormat?.type === 'json')).toBe(true)
-  })
-
   it('keeps decoder and audit state isolated between concurrent requests', async () => {
     let calls = 0
     const model = new MockLanguageModelV3({
@@ -416,8 +394,10 @@ describe('AMA structured terminal answer', () => {
     const { stream } = await answerModel.doStream(request)
     const parts = await convertReadableStreamToArray(stream)
     expect(textOf(parts)).toBe('Recovered after raw empty')
+    expect(parts.filter((part) => part.type === 'text-start')).toHaveLength(1)
     expect(model.doGenerateCalls).toHaveLength(2)
     expect(model.doStreamCalls).toHaveLength(2)
+    expect(model.doStreamCalls.every((call) => call.responseFormat?.type === 'json')).toBe(true)
   })
 
   it.each([
