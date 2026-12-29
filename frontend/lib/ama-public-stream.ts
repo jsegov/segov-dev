@@ -13,7 +13,7 @@ const protocolError = (): UIMessageChunk => ({
 })
 
 /** Project validated SDK events; loose SDK schemas may retain additional private fields. */
-export function projectAmaPublicChunk(chunk: UIMessageChunk): UIMessageChunk | null {
+function projectAmaPublicChunk(chunk: UIMessageChunk): UIMessageChunk | null {
   switch (chunk.type) {
     case 'start':
       return {

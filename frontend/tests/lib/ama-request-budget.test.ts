@@ -65,4 +65,13 @@ describe('AMA shared readiness and generation budget', () => {
     })
     expect(onReadiness).not.toHaveBeenCalled()
   })
+
+  it('clamps remaining generation budget to a 1,000ms floor when readiness consumes the budget', async () => {
+    vi.useFakeTimers()
+    const requestStartedAt = Date.UTC(2026, 8, 6)
+    vi.setSystemTime(requestStartedAt + 286_000)
+    waitForAmaInferenceEndpoint.mockResolvedValueOnce('warmed')
+
+    await expect(prepareAmaGeneration({ inference: true, requestStartedAt })).resolves.toBe(1_000)
+  })
 })

@@ -176,6 +176,7 @@ describe('/api/chat/wake route', () => {
       }),
     )
     expect(crossSiteFetch.status).toBe(403)
+    expect(crossSiteFetch.headers.get('X-Ama-Error-Kind')).toBeNull()
     expect(crossSiteFetch.headers.get('Cache-Control')).toBe('no-store')
     expect(await crossSiteFetch.json()).toEqual({
       error: 'Cross-site requests are not allowed.',

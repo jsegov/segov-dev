@@ -214,8 +214,8 @@ export async function readJsonBodyWithLimit(
   }
 }
 
-function hasValidSynthTraceSecret(req: Request, env: Record<string, string | undefined>): boolean {
-  const expected = env.AMA_SYNTH_TRACE_SECRET?.trim()
+function hasValidSynthTraceSecret(req: Request): boolean {
+  const expected = process.env.AMA_SYNTH_TRACE_SECRET?.trim()
   if (!expected) {
     return false
   }
@@ -239,20 +239,16 @@ function hasValidSynthTraceSecret(req: Request, env: Record<string, string | und
  * (local development and Vercel previews) and requests carrying a matching
  * `AMA_SYNTH_TRACE_SECRET` retain `synth-` IDs for synthetic trace collection.
  */
-export function sanitizeAmaConversationId(
-  candidate: string,
-  req: Request,
-  env: Record<string, string | undefined> = process.env,
-): string {
+export function sanitizeAmaConversationId(candidate: string, req: Request): string {
   const trimmed = candidate.trim()
   if (!trimmed) {
     return `visitor-${randomUUID()}`
   }
 
   if (
-    env.VERCEL_ENV === 'production' &&
+    process.env.VERCEL_ENV === 'production' &&
     trimmed.toLowerCase().startsWith(SYNTH_CONVERSATION_PREFIX) &&
-    !hasValidSynthTraceSecret(req, env)
+    !hasValidSynthTraceSecret(req)
   ) {
     return `visitor-${randomUUID()}`
   }

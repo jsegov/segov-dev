@@ -2,8 +2,8 @@ import { waitForAmaInferenceEndpoint, type AmaInferenceReadinessResult } from '@
 
 // Startup and generation share the same budget in the route and live evaluations.
 // Leave 15 seconds below Vercel's invocation limit for a classified failure.
-export const AMA_REQUEST_BUDGET_MS = 285_000
-export const AMA_INFERENCE_STARTUP_TIMEOUT_MS = 135_000
+const AMA_REQUEST_BUDGET_MS = 285_000
+const AMA_INFERENCE_STARTUP_TIMEOUT_MS = 135_000
 
 export async function prepareAmaGeneration(options: {
   inference: boolean

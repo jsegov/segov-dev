@@ -50,12 +50,9 @@ REVOKE ALL ON TABLE public.schema_migrations FROM PUBLIC;
 /**
  * @typedef {Object} RunMigrationsOptions
  * @property {SqlClientLike} [client]
- * @property {string} [databaseUrl]
  * @property {string} [migrationsDir]
  * @property {boolean} [dryRun]
- * @property {Record<string, string | undefined>} [env]
  * @property {(message: string) => void} [log]
- * @property {(message: string) => void} [warn]
  */
 
 /**
@@ -110,15 +107,9 @@ export function isPooledDatabaseUrl(databaseUrl) {
 
 /**
  * @param {Record<string, string | undefined>} [env]
- * @param {string} [overrideUrl]
- * @returns {{ url: string, source: 'override' | 'DATABASE_URL_UNPOOLED' | 'DATABASE_URL', isPooled: boolean }}
+ * @returns {{ url: string, source: 'DATABASE_URL_UNPOOLED' | 'DATABASE_URL', isPooled: boolean }}
  */
-export function resolveDatabaseUrl(env = process.env, overrideUrl) {
-  const explicit = overrideUrl?.trim()
-  if (explicit) {
-    return { url: explicit, source: 'override', isPooled: isPooledDatabaseUrl(explicit) }
-  }
-
+export function resolveDatabaseUrl(env = process.env) {
   const unpooled = env.DATABASE_URL_UNPOOLED?.trim()
   if (unpooled) {
     return {
@@ -172,12 +163,9 @@ async function readAppliedMigrations(client) {
 export async function runMigrations(options = {}) {
   const {
     client: providedClient,
-    databaseUrl,
     migrationsDir = DEFAULT_MIGRATIONS_DIR,
     dryRun = false,
-    env = process.env,
     log = console.log,
-    warn = console.warn,
   } = options
 
   const migrations = loadMigrations(migrationsDir)
@@ -185,9 +173,9 @@ export async function runMigrations(options = {}) {
   let ownsClient = false
 
   if (!client) {
-    const resolved = resolveDatabaseUrl(env, databaseUrl)
+    const resolved = resolveDatabaseUrl()
     if (resolved.isPooled) {
-      warn(
+      console.warn(
         'Using a pooled Neon connection string; prefer DATABASE_URL_UNPOOLED for schema migrations.',
       )
     }

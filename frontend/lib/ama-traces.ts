@@ -85,20 +85,6 @@ interface TraceWriteSkippedLog {
 
 type AmaTraceWriter = (trace: AmaTracePayload, signal: AbortSignal) => Promise<void>
 
-export interface PersistAmaTraceOptions {
-  databaseUrl?: string
-  enabled?: boolean
-  writer?: AmaTraceWriter
-  sleep?: (milliseconds: number) => Promise<void>
-  random?: () => number
-  now?: () => number
-  logFailure?: (event: TraceWriteFailureLog) => void
-  logSuccess?: (event: TraceWriteSuccessLog) => void
-  logSkipped?: (event: TraceWriteSkippedLog) => void
-  maxAttempts?: number
-  timeoutMs?: number
-}
-
 class AmaTraceConfigurationError extends Error {
   readonly code = 'AMA_TRACE_DATABASE_URL_MISSING'
 
@@ -296,10 +282,6 @@ function getNeonClient(databaseUrl: string): NeonQueryFunction<false, false> {
   return client
 }
 
-export function clearAmaTraceClients(): void {
-  neonClients.clear()
-}
-
 function createNeonWriter(databaseUrl: string): AmaTraceWriter {
   const sql = getNeonClient(databaseUrl)
 
@@ -482,7 +464,7 @@ function getErrorHttpStatus(error: unknown, errorChain: readonly object[]): numb
   return undefined
 }
 
-export function isRetryableAmaTraceError(error: unknown): boolean {
+function isRetryableAmaTraceError(error: unknown): boolean {
   const errorChain = collectErrorChain(error)
 
   for (const node of errorChain) {
@@ -570,21 +552,20 @@ function defaultLogSkipped(event: TraceWriteSkippedLog) {
   console.info(JSON.stringify(event))
 }
 
-function getRetryDelay(attempt: number, random: () => number): number {
+function getRetryDelay(attempt: number): number {
   const exponentialDelay = 250 * 2 ** (attempt - 1)
-  return exponentialDelay + Math.floor(random() * exponentialDelay)
+  return exponentialDelay + Math.floor(Math.random() * exponentialDelay)
 }
 
-export async function persistAmaTrace(
-  trace: AmaTracePayload,
-  options: PersistAmaTraceOptions = {},
-): Promise<void> {
-  const logFailure = options.logFailure ?? defaultLogFailure
-  const logSuccess = options.logSuccess ?? defaultLogSuccess
-  const logSkipped = options.logSkipped ?? defaultLogSkipped
-  const enabled = options.enabled ?? process.env.AMA_TRACE_LOGGING_ENABLED !== '0'
-  if (!enabled) {
-    logSkipped({
+function sleep(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds))
+}
+
+const MAX_AMA_TRACE_WRITE_ATTEMPTS = 3
+
+export async function persistAmaTrace(trace: AmaTracePayload): Promise<void> {
+  if (process.env.AMA_TRACE_LOGGING_ENABLED === '0') {
+    defaultLogSkipped({
       event: 'ama_trace_skipped',
       traceId: trace.id,
       reason: 'disabled',
@@ -593,16 +574,16 @@ export async function persistAmaTrace(
     return
   }
 
-  const databaseUrl = options.databaseUrl ?? process.env.DATABASE_URL
-  if (!options.writer && !databaseUrl) {
+  const databaseUrl = process.env.DATABASE_URL
+  if (!databaseUrl) {
     const error = new AmaTraceConfigurationError()
-    logSkipped({
+    defaultLogSkipped({
       event: 'ama_trace_skipped',
       traceId: trace.id,
       reason: 'missing_database_url',
       deploymentEnvironment: trace.deploymentEnvironment,
     })
-    logFailure({
+    defaultLogFailure({
       event: 'ama_trace_write_failed',
       traceId: trace.id,
       attemptCount: 0,
@@ -613,28 +594,21 @@ export async function persistAmaTrace(
     return
   }
 
-  const writer = options.writer ?? createNeonWriter(databaseUrl!)
-  const sleep =
-    options.sleep ??
-    ((milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)))
-  const random = options.random ?? Math.random
-  const now = options.now ?? Date.now
-  const maxAttempts = options.maxAttempts ?? 3
-  const timeoutMs = options.timeoutMs ?? DEFAULT_AMA_TRACE_TIMEOUT_MS
-  const startedAt = now()
+  const writer = createNeonWriter(databaseUrl)
+  const startedAt = Date.now()
   let attemptCount = 0
   let lastError: unknown
 
-  while (attemptCount < maxAttempts) {
+  while (attemptCount < MAX_AMA_TRACE_WRITE_ATTEMPTS) {
     attemptCount += 1
 
     try {
-      await runWithTimeout(writer, trace, timeoutMs)
-      logSuccess({
+      await runWithTimeout(writer, trace, DEFAULT_AMA_TRACE_TIMEOUT_MS)
+      defaultLogSuccess({
         event: 'ama_trace_write_succeeded',
         traceId: trace.id,
         attempt: attemptCount,
-        durationMs: Math.max(0, Math.round(now() - startedAt)),
+        durationMs: Math.max(0, Math.round(Date.now() - startedAt)),
         provider: trace.provider,
         deploymentEnvironment: trace.deploymentEnvironment,
         finishReason: trace.finishReason,
@@ -642,15 +616,15 @@ export async function persistAmaTrace(
       return
     } catch (error) {
       lastError = error
-      if (attemptCount >= maxAttempts || !isRetryableAmaTraceError(error)) {
+      if (attemptCount >= MAX_AMA_TRACE_WRITE_ATTEMPTS || !isRetryableAmaTraceError(error)) {
         break
       }
 
-      await sleep(getRetryDelay(attemptCount, random))
+      await sleep(getRetryDelay(attemptCount))
     }
   }
 
-  logFailure({
+  defaultLogFailure({
     event: 'ama_trace_write_failed',
     traceId: trace.id,
     attemptCount,

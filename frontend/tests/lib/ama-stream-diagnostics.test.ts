@@ -9,7 +9,6 @@ import {
   createAmaPublicErrorToken,
   getAmaErrorPresentation,
   getAmaStreamErrorDetails,
-  getAmaStreamErrorType,
   sanitizeAmaChatHttpResponse,
   summarizeAmaUiMessage,
 } from '@/lib/ama-stream-diagnostics'
@@ -40,11 +39,6 @@ describe('AMA stream diagnostics', () => {
       trimmedTextLength: 14,
     })
     expect(JSON.stringify(summary)).not.toContain('private')
-  })
-
-  it('reduces errors to their type', () => {
-    expect(getAmaStreamErrorType(new TypeError('secret details'))).toBe('TypeError')
-    expect(getAmaStreamErrorType('secret details')).toBe('string')
   })
 
   it('classifies nested retryable provider errors without exposing their payload', () => {
@@ -105,10 +99,15 @@ describe('AMA stream diagnostics', () => {
     })
   })
 
-  it('treats browser fetch failures as retryable disconnects', () => {
+  it('treats browser fetch failures as retryable disconnects and reduces primitive throws to their typeof', () => {
     expect(getAmaStreamErrorDetails(new TypeError('Failed to fetch'))).toEqual({
       errorType: 'TypeError',
       errorKind: 'network',
+      retryable: true,
+    })
+    expect(getAmaStreamErrorDetails('secret details')).toEqual({
+      errorType: 'string',
+      errorKind: 'unknown',
       retryable: true,
     })
   })

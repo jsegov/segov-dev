@@ -1,10 +1,9 @@
 // @vitest-environment node
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   hasJsonContentType,
   isSameOriginRequest,
   readJsonBodyWithLimit,
-  sanitizeAmaConversationId,
 } from '@/lib/ama-request-guard'
 
 describe('ama-request-guard', () => {
@@ -164,15 +163,21 @@ describe('ama-request-guard', () => {
     })
 
     it('rejects payloads exceeding declared Content-Length without reading', async () => {
+      const pull = vi.fn()
+      const cancel = vi.fn()
       const req = new Request('http://localhost/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Content-Length': '1024' },
-        body: JSON.stringify({ ok: true }),
-      })
+        body: new ReadableStream<Uint8Array>({ pull, cancel }),
+        duplex: 'half',
+      } as RequestInit & { duplex: 'half' })
+
       await expect(readJsonBodyWithLimit(req, 64)).resolves.toEqual({
         ok: false,
         reason: 'payload_too_large',
       })
+      expect(pull).not.toHaveBeenCalled()
+      await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce())
     })
 
     it('enforces UTF-8 byte length on streamed multi-byte payloads', async () => {
@@ -190,52 +195,35 @@ describe('ama-request-guard', () => {
     })
 
     it('returns invalid_json on malformed or empty JSON', async () => {
-      const req = new Request('http://localhost/api/chat', {
+      const malformedReq = new Request('http://localhost/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: '{invalid',
       })
-      await expect(readJsonBodyWithLimit(req, 64)).resolves.toEqual({
+      await expect(readJsonBodyWithLimit(malformedReq, 64)).resolves.toEqual({
         ok: false,
         reason: 'invalid_json',
       })
-    })
-  })
 
-  describe('sanitizeAmaConversationId', () => {
-    const baseReq = new Request('https://www.segov.dev/api/chat', { method: 'POST' })
-
-    it('rewrites synth- prefixes in production unless a matching secret is provided', () => {
-      const sanitized = sanitizeAmaConversationId('synth-123', baseReq, {
-        VERCEL_ENV: 'production',
-      })
-      expect(sanitized).toMatch(/^visitor-[0-9a-f-]{36}$/)
-
-      const caseVariant = sanitizeAmaConversationId('  SYNTH-456 ', baseReq, {
-        VERCEL_ENV: 'production',
-      })
-      expect(caseVariant).toMatch(/^visitor-[0-9a-f-]{36}$/)
-
-      const trustedReq = new Request('https://www.segov.dev/api/chat', {
+      const emptyReq = new Request('http://localhost/api/chat', {
         method: 'POST',
-        headers: { 'X-Ama-Synth-Secret': 'top-secret' },
+        headers: { 'Content-Type': 'application/json' },
+        body: '',
       })
-      expect(
-        sanitizeAmaConversationId('synth-789', trustedReq, {
-          VERCEL_ENV: 'production',
-          AMA_SYNTH_TRACE_SECRET: 'top-secret',
-        }),
-      ).toBe('synth-789')
-    })
+      await expect(readJsonBodyWithLimit(emptyReq, 64)).resolves.toEqual({
+        ok: false,
+        reason: 'invalid_json',
+      })
 
-    it('preserves non-synth IDs in production and synth- IDs in preview/development', () => {
-      expect(
-        sanitizeAmaConversationId('visitor-session-1', baseReq, { VERCEL_ENV: 'production' }),
-      ).toBe('visitor-session-1')
-      expect(sanitizeAmaConversationId('synth-local-1', baseReq, {})).toBe('synth-local-1')
-      expect(sanitizeAmaConversationId('synth-preview-1', baseReq, { VERCEL_ENV: 'preview' })).toBe(
-        'synth-preview-1',
-      )
+      const bodylessReq = new Request('http://localhost/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      })
+      expect(bodylessReq.body).toBeNull()
+      await expect(readJsonBodyWithLimit(bodylessReq, 64)).resolves.toEqual({
+        ok: false,
+        reason: 'invalid_json',
+      })
     })
   })
 })

@@ -102,23 +102,18 @@ export async function wakeAmaInferenceEndpoint(
 export async function waitForAmaInferenceEndpoint(
   options: {
     timeoutMs?: number
-    requestTimeoutMs?: number
-    initialDelayMs?: number
-    maxDelayMs?: number
     signal?: AbortSignal
   } = {},
 ): Promise<AmaInferenceReadinessResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_READINESS_TIMEOUT_MS
-  const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_READINESS_REQUEST_TIMEOUT_MS
-  const maxDelayMs = options.maxDelayMs ?? DEFAULT_READINESS_MAX_DELAY_MS
   const deadline = Date.now() + timeoutMs
-  let nextDelayMs = options.initialDelayMs ?? DEFAULT_READINESS_INITIAL_DELAY_MS
+  let nextDelayMs = DEFAULT_READINESS_INITIAL_DELAY_MS
 
   while (true) {
     options.signal?.throwIfAborted()
     const remainingMs = Math.max(1, deadline - Date.now())
     const result = await wakeAmaInferenceEndpoint({
-      timeoutMs: Math.min(requestTimeoutMs, remainingMs),
+      timeoutMs: Math.min(DEFAULT_READINESS_REQUEST_TIMEOUT_MS, remainingMs),
       signal: options.signal,
     })
 
@@ -135,6 +130,6 @@ export async function waitForAmaInferenceEndpoint(
     if (deadline - Date.now() <= 0) {
       return 'timed_out'
     }
-    nextDelayMs = Math.min(Math.max(nextDelayMs * 2, 1), maxDelayMs)
+    nextDelayMs = Math.min(Math.max(nextDelayMs * 2, 1), DEFAULT_READINESS_MAX_DELAY_MS)
   }
 }

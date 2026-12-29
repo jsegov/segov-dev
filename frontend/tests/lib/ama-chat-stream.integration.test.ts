@@ -126,6 +126,8 @@ describe('production AMA route → SDK transport', () => {
     vi.stubEnv('EDGE_CONFIG', 'https://edge-config.example')
     vi.stubEnv('AMA_INFERENCE_BASE_URL', '')
     vi.stubEnv('AMA_CHAT_MODEL', 'openai/gpt-5-mini')
+    vi.stubEnv('VERCEL_ENV', '')
+    vi.stubEnv('AMA_SYNTH_TRACE_SECRET', '')
     vi.spyOn(console, 'info').mockImplementation(() => undefined)
     vi.spyOn(console, 'error').mockImplementation(() => undefined)
   })
@@ -619,8 +621,16 @@ describe('production AMA route → SDK transport', () => {
       expect(JSON.stringify(trace)).toContain('"sourceKind":"personal"')
       expect(JSON.stringify(trace)).toContain('"retrievalStatus":"found"')
     }
-    expect(state.persist.mock.calls[1]?.[0].requestTrigger).toBe('regenerate-message')
-    expect(state.persist.mock.calls[1]?.[0].id).not.toBe(state.persist.mock.calls[0]?.[0].id)
+    const firstTrace = state.persist.mock.calls[0]?.[0] as Traces.AmaTracePayload
+    const regeneratedTrace = state.persist.mock.calls[1]?.[0] as Traces.AmaTracePayload
+    const followUpTrace = state.persist.mock.calls[2]?.[0] as Traces.AmaTracePayload
+    expect(firstTrace.turn).toBe(1)
+    expect(regeneratedTrace.turn).toBe(1)
+    expect(regeneratedTrace.conversationId).toBe(firstTrace.conversationId)
+    expect(regeneratedTrace.requestTrigger).toBe('regenerate-message')
+    expect(regeneratedTrace.id).not.toBe(firstTrace.id)
+    expect(followUpTrace.conversationId).toBe(firstTrace.conversationId)
+    expect(followUpTrace.turn).toBe(2)
     expect(chat.messages.filter((message) => message.role === 'assistant').map(getText)).toEqual([
       'I preserve local drafts through interrupted work.',
       'You are welcome.',
@@ -636,24 +646,149 @@ describe('production AMA route → SDK transport', () => {
     }
   })
 
-  it('regenerates through the public transport with distinct traces', async () => {
-    useModel([answer('Original'), answer('Replacement')])
+  it('returns the response before the after callback and Neon write finish', async () => {
+    let finishWrite: (() => void) | undefined
+    state.persist.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          finishWrite = resolve
+        }),
+    )
+    useModel([toolCall('get_public_site_content', 'public-1'), answer('I build AI tools.')])
     const { POST } = await import('@/app/api/chat/route')
-    const chat = new Chat({
-      transport: new DefaultChatTransport({
-        fetch: (_url, init) => POST(new Request('http://localhost/api/chat', init)),
+
+    const response = await POST(
+      new Request('http://localhost/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'chat-id',
+          trigger: 'submit-message',
+          messages: [
+            {
+              id: 'conversation-user',
+              role: 'user',
+              parts: [{ type: 'text', text: 'Tell me about yourself.' }],
+            },
+          ],
+        }),
       }),
+    )
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toContain('I build AI tools.')
+    expect(state.after).toHaveLength(1)
+    expect(state.persist).not.toHaveBeenCalled()
+
+    let afterFinished = false
+    const afterPromise = state.after[0]().then(() => {
+      afterFinished = true
     })
-    await chat.sendMessage({ text: 'Hi' })
-    await chat.regenerate()
+    await vi.waitFor(() => {
+      expect(state.persist).toHaveBeenCalledTimes(1)
+    })
+    expect(afterFinished).toBe(false)
+
+    const trace = state.persist.mock.calls[0]?.[0] as Traces.AmaTracePayload
+    expect(trace).toMatchObject({
+      conversationId: 'conversation-user',
+      turn: 1,
+      requestTrigger: 'submit-message',
+    })
+    expect(trace.responseMessages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          role: 'assistant',
+          content: expect.arrayContaining([expect.objectContaining({ type: 'tool-call' })]),
+        }),
+        expect.objectContaining({
+          role: 'tool',
+          content: expect.arrayContaining([expect.objectContaining({ type: 'tool-result' })]),
+        }),
+      ]),
+    )
+
+    finishWrite?.()
+    await afterPromise
+    expect(afterFinished).toBe(true)
+  })
+
+  it('prevents public visitors from spoofing synth- conversation IDs in production', async () => {
+    vi.stubEnv('VERCEL_ENV', 'production')
+    vi.stubEnv('AMA_SYNTH_TRACE_SECRET', '')
+    useModel([answer('ok'), answer('ok'), answer('ok')])
+    const { POST } = await import('@/app/api/chat/route')
+
+    for (const id of ['synth-spoof-1', '  SYNTH-456 ', 'regular-visitor-id']) {
+      const response = await POST(
+        new Request('http://localhost/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            messages: [{ id, role: 'user', parts: [{ type: 'text', text: 'Hi' }] }],
+          }),
+        }),
+      )
+      expect(response.status).toBe(200)
+      await response.text()
+    }
     await Promise.all(state.after.map((callback) => callback()))
-    expect(chat.messages.filter((message) => message.role === 'assistant').map(getText)).toEqual([
-      'Replacement',
-    ])
-    const traces = state.persist.mock.calls.map(([trace]) => trace)
-    expect(traces).toHaveLength(2)
-    expect(traces[0].id).not.toBe(traces[1].id)
-    expect(traces[1].requestTrigger).toBe('regenerate-message')
+
+    const firstTrace = state.persist.mock.calls[0]?.[0] as Traces.AmaTracePayload
+    const secondTrace = state.persist.mock.calls[1]?.[0] as Traces.AmaTracePayload
+    const thirdTrace = state.persist.mock.calls[2]?.[0] as Traces.AmaTracePayload
+    const visitorUuidPattern =
+      /^visitor-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
+    expect(firstTrace.conversationId).toMatch(visitorUuidPattern)
+    expect(secondTrace.conversationId).toMatch(visitorUuidPattern)
+    expect(thirdTrace.conversationId).toBe('regular-visitor-id')
+  })
+
+  it('preserves synth- conversation IDs in non-production and with matching secret in production', async () => {
+    useModel([answer('ok'), answer('ok'), answer('ok'), answer('ok'), answer('ok')])
+    const { POST } = await import('@/app/api/chat/route')
+
+    async function sendChat(id: string, secretHeader?: string) {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (secretHeader !== undefined) {
+        headers['X-Ama-Synth-Secret'] = secretHeader
+      }
+      const response = await POST(
+        new Request('http://localhost/api/chat', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            messages: [{ id, role: 'user', parts: [{ type: 'text', text: 'Hi' }] }],
+          }),
+        }),
+      )
+      expect(response.status).toBe(200)
+      await response.text()
+    }
+
+    vi.stubEnv('VERCEL_ENV', '')
+    vi.stubEnv('AMA_SYNTH_TRACE_SECRET', '')
+    await sendChat('synth-local-1')
+
+    vi.stubEnv('VERCEL_ENV', 'preview')
+    await sendChat('synth-preview-1')
+
+    vi.stubEnv('VERCEL_ENV', 'production')
+    vi.stubEnv('AMA_SYNTH_TRACE_SECRET', 'trusted-synth-token')
+    await sendChat('synth-trusted-1', 'trusted-synth-token')
+    await sendChat('synth-wrong-length', 'wrong-token')
+    await sendChat('synth-wrong-equal-length', 'trusted-synth-tokeX')
+
+    await Promise.all(state.after.map((callback) => callback()))
+
+    const traces = state.persist.mock.calls.map(([trace]) => trace as Traces.AmaTracePayload)
+    expect(traces).toHaveLength(5)
+    expect(traces[0]?.conversationId).toBe('synth-local-1')
+    expect(traces[1]?.conversationId).toBe('synth-preview-1')
+    expect(traces[2]?.conversationId).toBe('synth-trusted-1')
+    expect(traces[3]?.conversationId).toMatch(/^visitor-/)
+    expect(traces[4]?.conversationId).toMatch(/^visitor-/)
   })
 
   it('settles traces when the client aborts a pending provider stream', async () => {
@@ -710,12 +845,17 @@ describe('production AMA route → SDK transport', () => {
   })
 
   it('classifies provider stream errors without exposing their contents', async () => {
+    const providerError = Object.assign(new Error('PRIVATE_PROVIDER_ERROR'), {
+      name: 'AI_APICallError',
+      statusCode: 503,
+      isRetryable: true,
+    })
     state.model = new MockLanguageModelV3({
       doStream: async () => ({
         stream: new ReadableStream({
           start(controller) {
             controller.enqueue({ type: 'stream-start', warnings: [] })
-            controller.enqueue({ type: 'error', error: new Error('PRIVATE_PROVIDER_ERROR') })
+            controller.enqueue({ type: 'error', error: providerError })
             controller.close()
           },
         }),
@@ -733,7 +873,7 @@ describe('production AMA route → SDK transport', () => {
     )
     const wire = await response.text()
     await Promise.all(state.after.map((callback) => callback()))
-    expect(wire).toContain('AMA_ERROR:')
+    expect(wire).toContain('"errorText":"AMA_ERROR:provider_unavailable"')
     expect(wire).not.toContain('PRIVATE_PROVIDER_ERROR')
     expect(state.persist).not.toHaveBeenCalled()
   })
@@ -821,10 +961,17 @@ describe('production AMA route → SDK transport', () => {
     [],
     1,
     'bad',
+    {},
     { messages: null },
+    { messages: [] },
     { messages: [null] },
-    { messages: [{ role: 'invalid', parts: [] }] },
-    { messages: [], trigger: 'unsupported' },
+    { messages: [{ role: 'user', parts: [{ type: 'text', text: 'Hi' }] }] },
+    { messages: [{ id: 'u1', role: 'invalid', parts: [{ type: 'text', text: 'Hi' }] }] },
+    { messages: [{ id: 'u1', role: 'user', parts: [] }] },
+    {
+      messages: [{ id: 'u1', role: 'user', parts: [{ type: 'text', text: 'Hi' }] }],
+      trigger: 'unsupported',
+    },
   ])('returns a classified HTTP 400 for an invalid request', async (body) => {
     useModel([])
     const { POST } = await import('@/app/api/chat/route')
