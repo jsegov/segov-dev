@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { DefaultChatTransport } from 'ai'
 import { type UIMessage, useChat } from '@ai-sdk/react'
-import { AlertCircle, ArrowDown, Plus, RotateCcw } from 'lucide-react'
+import { AlertCircle, ArrowDown, RotateCcw } from 'lucide-react'
 import {
   AgentActivityStrip,
   INITIAL_AGENT_ACTIVITY_STATE,
@@ -810,7 +810,7 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
     if (messages.length >= MAX_CHAT_MESSAGES) {
       setInlineError({
         title: 'Conversation limit reached',
-        description: 'Start a new chat to keep asking questions.',
+        description: 'Run /clear to start a fresh session.',
         action: 'reset',
       })
       return false
@@ -893,7 +893,7 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-background font-sans text-foreground">
-      <Navbar onNewChat={canClear ? resetSession : undefined} />
+      <Navbar />
 
       <main id="main-content" className="relative flex min-h-0 flex-1 flex-col">
         <div
@@ -985,8 +985,8 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
                       onClick={resetSession}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-foreground/35 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
-                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>New chat</span>
+                      <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Clear session</span>
                     </button>
                   )}
                   {inlineError.action === 'retry' && canRetry && (

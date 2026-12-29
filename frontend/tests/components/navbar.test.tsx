@@ -50,15 +50,6 @@ describe('navigation', () => {
     expect(screen.queryByRole('button', { name: 'New chat' })).not.toBeInTheDocument()
   })
 
-  it('renders a New chat action only when onNewChat is provided and invokes it on click', () => {
-    const onNewChat = vi.fn()
-    render(<Navbar onNewChat={onNewChat} />)
-
-    const newChatButton = screen.getByRole('button', { name: 'New chat' })
-    fireEvent.click(newChatButton)
-    expect(onNewChat).toHaveBeenCalledTimes(1)
-  })
-
   it('exposes mobile drawer expanded state, lists Blog/GitHub/LinkedIn/X, and restores focus on Escape', () => {
     render(<Navbar />)
     const toggle = screen.getByRole('button', { name: 'Toggle navigation' })

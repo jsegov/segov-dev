@@ -244,7 +244,7 @@ export function AmaComposer({
           aria-label="Ask a question"
           placeholder={
             isAtTurnLimit
-              ? 'Conversation limit reached — type /clear or start a new chat'
+              ? 'Conversation limit reached — type /clear to reset'
               : 'Ask anything, or run /career, /projects, /help…'
           }
           value={value}

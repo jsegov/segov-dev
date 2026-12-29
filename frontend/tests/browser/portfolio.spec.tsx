@@ -49,7 +49,9 @@ test('streams, announces once on completion, retries, restores history and clear
   await expect(transcript).toContainText('A regenerated answer about projects.')
   await expect(announcement).toBeEmpty()
 
-  await page.getByRole('button', { name: 'New chat', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'New chat', exact: true })).toHaveCount(0)
+  await input.fill('/clear')
+  await input.press('Enter')
   await expect(transcript.getByTestId('intro-briefing')).toBeVisible()
   await expect(transcript.getByTestId('starter-prompts')).toBeVisible()
   await expect(transcript).not.toContainText('A regenerated answer')
@@ -76,7 +78,7 @@ test('stops a partial response without reporting a failed completion', async ({ 
 })
 
 for (const failure of ['blocked', 'quota'] as const) {
-  test(`keeps chat and New chat working after ${failure} storage failure`, async ({ page }) => {
+  test(`keeps chat and /clear working after ${failure} storage failure`, async ({ page }) => {
     await installChatFixture(page, { responses: ['An in-memory answer.'] })
     await page.addInitScript(
       ({ failure, storageKey }) => {
@@ -109,7 +111,8 @@ for (const failure of ['blocked', 'quota'] as const) {
     await expect(page.getByText('Local history unavailable', { exact: true })).toHaveCount(1)
     await page.getByRole('button', { name: 'Dismiss notification' }).click()
     await expect(page.getByText('Local history unavailable', { exact: true })).toHaveCount(0)
-    await page.getByRole('button', { name: 'New chat', exact: true }).click()
+    await input.fill('/clear')
+    await input.press('Enter')
     await expect(page.getByRole('region', { name: 'Conversation' })).not.toContainText(
       'An in-memory answer.',
     )

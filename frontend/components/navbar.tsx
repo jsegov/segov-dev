@@ -2,7 +2,7 @@
 
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
-import { Github, Linkedin, Menu, Plus, X } from 'lucide-react'
+import { Github, Linkedin, Menu, X } from 'lucide-react'
 import React, { useId, useRef, useState } from 'react'
 import { ThemeToggle } from '@/components/theme-toggle'
 import { XIcon } from '@/components/x-icon'
@@ -20,11 +20,7 @@ const socialLinks = [
   { name: 'X', href: PUBLIC_X_PROFILE_URL, icon: XIcon },
 ] as const
 
-export interface NavbarProps {
-  onNewChat?: () => void
-}
-
-export function Navbar({ onNewChat }: NavbarProps = {}) {
+export function Navbar() {
   const pathname = usePathname()
   const [isMenuOpen, setIsMenuOpen] = useState(false)
   const mobileMenuId = useId()
@@ -98,20 +94,6 @@ export function Navbar({ onNewChat }: NavbarProps = {}) {
               })}
             </div>
           </div>
-
-          {onNewChat && (
-            <button
-              type="button"
-              onClick={() => {
-                setIsMenuOpen(false)
-                onNewChat()
-              }}
-              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-foreground/30 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>New chat</span>
-            </button>
-          )}
 
           <ThemeToggle />
 

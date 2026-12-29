@@ -28,15 +28,7 @@ vi.mock('@ai-sdk/react', () => ({
 }))
 
 vi.mock('@/components/navbar', () => ({
-  Navbar: ({ onNewChat }: { onNewChat?: () => void }) => (
-    <div data-testid="navbar">
-      {onNewChat && (
-        <button type="button" onClick={onNewChat}>
-          New chat
-        </button>
-      )}
-    </div>
-  ),
+  Navbar: () => <div data-testid="navbar" />,
 }))
 
 vi.mock('@/hooks/use-toast', () => ({
@@ -697,7 +689,7 @@ describe('AmaWorkspace', () => {
 
     const invalidAlert = screen.getByRole('alert')
     expect(invalidAlert).toHaveTextContent('Conversation could not be processed')
-    expect(within(invalidAlert).getByRole('button', { name: 'New chat' })).toBeInTheDocument()
+    expect(within(invalidAlert).getByRole('button', { name: 'Clear session' })).toBeInTheDocument()
   })
 
   it('does not render empty assistant bubbles for tool-only parts', () => {
@@ -747,7 +739,7 @@ describe('AmaWorkspace', () => {
     })
   })
 
-  it('handles /help locally without mutating useChat history or storage and clears via New chat', () => {
+  it('handles /help locally without mutating useChat history or storage and clears via /clear', () => {
     mockChatReturn({ messages: [] })
 
     render(<AmaWorkspace intro={INTRO_FIXTURE} />)
@@ -765,9 +757,10 @@ describe('AmaWorkspace', () => {
     expect(screen.getByRole('region', { name: 'Conversation' })).toHaveTextContent('/projects')
     expect(screen.getByRole('region', { name: 'Conversation' })).toHaveTextContent('/clear')
     expect(screen.getByRole('status')).toHaveTextContent('Commands:')
+    expect(screen.queryByRole('button', { name: 'New chat' })).not.toBeInTheDocument()
 
-    const newChatButton = screen.getByRole('button', { name: 'New chat' })
-    fireEvent.click(newChatButton)
+    fireEvent.change(input, { target: { value: '/clear' } })
+    fireEvent.submit(input.closest('form')!)
     expect(screen.getByRole('region', { name: 'Conversation' })).not.toHaveTextContent('Commands:')
   })
 
@@ -1043,7 +1036,7 @@ describe('AmaWorkspace', () => {
     })
   })
 
-  it('keeps chat and New chat working when access to localStorage is blocked, with one notice', () => {
+  it('keeps chat and /clear working when access to localStorage is blocked, with one notice', () => {
     Object.defineProperty(window, 'localStorage', {
       configurable: true,
       get: () => {
@@ -1057,7 +1050,8 @@ describe('AmaWorkspace', () => {
     fireEvent.submit(input.closest('form')!)
     expect(sendMessageMock).toHaveBeenCalledWith({ text: 'Tell me about your work' })
 
-    fireEvent.click(screen.getByRole('button', { name: 'New chat' }))
+    fireEvent.change(input, { target: { value: '/clear' } })
+    fireEvent.submit(input.closest('form')!)
     expect(setMessagesMock).toHaveBeenCalledWith([])
     expect(
       toastMock.mock.calls.filter(([notice]) => notice.title === 'Local history unavailable'),
@@ -1073,7 +1067,9 @@ describe('AmaWorkspace', () => {
     })
 
     render(<AmaWorkspace intro={INTRO_FIXTURE} />)
-    fireEvent.click(screen.getByRole('button', { name: 'New chat' }))
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    fireEvent.change(input, { target: { value: '/clear' } })
+    fireEvent.submit(input.closest('form')!)
 
     expect(setMessagesMock).toHaveBeenCalledWith([])
     expect(
