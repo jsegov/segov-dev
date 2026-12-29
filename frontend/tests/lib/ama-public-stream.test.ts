@@ -18,7 +18,13 @@ function source(events: unknown[], ending = 'data: [DONE]\n\n', chunkSize = 1) {
         offset = Math.min(bytes.length, offset + chunkSize)
       },
     }),
-    { headers: { 'X-Ama-Trace-Id': 'trace', 'Content-Length': String(bytes.length) } },
+    {
+      headers: {
+        'X-Ama-Trace-Id': 'trace',
+        'Content-Length': String(bytes.length),
+        'Content-Encoding': 'gzip',
+      },
+    },
   )
 }
 function events(wire: string) {
@@ -74,6 +80,7 @@ describe('AMA public stream boundary', () => {
       expect(wire.match(/\[DONE\]/g)).toHaveLength(1)
       expect(response.headers.get('X-Ama-Trace-Id')).toBe('trace')
       expect(response.headers.get('Content-Length')).toBeNull()
+      expect(response.headers.get('Content-Encoding')).toBeNull()
       expect(response.headers.get('Cache-Control')).toBe('no-store')
       expect(response.headers.get('x-vercel-ai-ui-message-stream')).toBe('v1')
     },

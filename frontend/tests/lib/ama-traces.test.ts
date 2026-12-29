@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest'
 
 const { neonMock, sqlTagMock, transactionMock } = vi.hoisted(() => {
   const transaction = vi.fn()
@@ -19,13 +19,7 @@ vi.mock('@neondatabase/serverless', () => ({
   neon: neonMock,
 }))
 
-import {
-  clearAmaTraceClients,
-  createAmaTraceCollector,
-  isRetryableAmaTraceError,
-  persistAmaTrace,
-  type AmaTracePayload,
-} from '@/lib/ama-traces'
+import { createAmaTraceCollector, persistAmaTrace, type AmaTracePayload } from '@/lib/ama-traces'
 import {
   AMA_PROMPT_MANIFEST,
   AMA_SYSTEM_PROMPT_VERSION,
@@ -445,29 +439,34 @@ describe('AMA trace collection', () => {
 })
 
 describe('AMA trace persistence', () => {
-  const consoleInfoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined)
-  const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  let consoleInfoSpy: MockInstance
+  let consoleWarnSpy: MockInstance
+  let consoleErrorSpy: MockInstance
 
   beforeEach(() => {
     vi.clearAllMocks()
-    clearAmaTraceClients()
-    consoleInfoSpy.mockClear()
-    consoleWarnSpy.mockClear()
-    transactionMock.mockResolvedValue([[], []])
-    neonMock.mockReturnValue(sqlTagMock)
+    neonMock.mockReset().mockReturnValue(sqlTagMock)
+    sqlTagMock.mockClear()
+    transactionMock.mockReset().mockResolvedValue([[], []])
+    consoleInfoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined)
+    consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    vi.stubEnv('DATABASE_URL', 'postgresql://example.test/neondb')
+    vi.stubEnv('AMA_TRACE_LOGGING_ENABLED', '')
   })
 
-  afterAll(() => {
-    consoleInfoSpy.mockRestore()
-    consoleWarnSpy.mockRestore()
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllEnvs()
+    vi.restoreAllMocks()
   })
 
   it('writes the prompt manifest and trace in one idempotent HTTP transaction with JSON fidelity', async () => {
+    vi.resetModules()
+    const { persistAmaTrace: freshPersistAmaTrace } = await import('@/lib/ama-traces')
     const trace = createTrace()
 
-    await persistAmaTrace(trace, {
-      databaseUrl: 'postgresql://example.test/neondb',
-    })
+    await freshPersistAmaTrace(trace)
 
     expect(neonMock).toHaveBeenCalledWith('postgresql://example.test/neondb')
     expect(transactionMock).toHaveBeenCalledTimes(1)
@@ -485,58 +484,85 @@ describe('AMA trace persistence', () => {
     expect(JSON.parse(queries[1].values[11])).toEqual(trace.totalUsage)
     expect(transactionOptions.fetchOptions.signal).toBeInstanceOf(AbortSignal)
 
-    await persistAmaTrace(trace, {
-      databaseUrl: 'postgresql://example.test/neondb',
-    })
+    await freshPersistAmaTrace(trace)
     expect(neonMock).toHaveBeenCalledTimes(1)
     expect(transactionMock).toHaveBeenCalledTimes(2)
     expect(transactionMock.mock.calls[1]?.[0]?.[1]?.values[0]).toBe(trace.id)
 
-    await persistAmaTrace(trace, {
-      databaseUrl: 'postgresql://other.test/neondb',
-    })
+    vi.stubEnv('DATABASE_URL', 'postgresql://other.test/neondb')
+    await freshPersistAmaTrace(trace)
     expect(neonMock).toHaveBeenCalledTimes(2)
     expect(neonMock).toHaveBeenNthCalledWith(2, 'postgresql://other.test/neondb')
   })
 
-  it('retries transient writes independently with exponential jittered backoff', async () => {
-    const transientError = Object.assign(new Error('connection dropped'), { code: '08006' })
-    const writer = vi
-      .fn()
-      .mockRejectedValueOnce(transientError)
-      .mockRejectedValueOnce(transientError)
-      .mockResolvedValueOnce(undefined)
-    const sleep = vi.fn().mockResolvedValue(undefined)
-    const logFailure = vi.fn()
-
-    await persistAmaTrace(createTrace(), {
-      writer,
-      sleep,
-      random: () => 0,
-      logFailure,
+  it('counts user messages across turns and persists turn > 1', async () => {
+    const multiTurnMessages = [
+      { role: 'user', content: 'First question' },
+      { role: 'assistant', content: [{ type: 'text', text: 'First answer' }] },
+      { role: 'user', content: 'Follow-up question' },
+    ]
+    const collector = createAmaTraceCollector({
+      traceId: '019fb5bf-c1a4-78e4-8ff0-4d0a6aa3e27c',
+      conversationId: 'conversation-multi-turn',
+      requestTrigger: 'submit-message',
+      deploymentEnvironment: 'production',
+      model: 'openai/gpt-5.6-sol',
     })
+    collector.prepareCall({
+      prompt: multiTurnMessages,
+    } as Parameters<typeof collector.prepareCall>[0])
+    collector.onFinish(createFinishEvent('openai') as Parameters<typeof collector.onFinish>[0])
 
-    expect(writer).toHaveBeenCalledTimes(3)
-    expect(sleep).toHaveBeenNthCalledWith(1, 250)
-    expect(sleep).toHaveBeenNthCalledWith(2, 500)
-    expect(logFailure).not.toHaveBeenCalled()
+    const trace = await collector.payload
+    expect(trace?.turn).toBe(2)
+
+    await persistAmaTrace(trace!)
+
+    expect(transactionMock).toHaveBeenCalledTimes(1)
+    const [queries] = transactionMock.mock.calls[0]!
+    expect(queries[1].values[1]).toBe('conversation-multi-turn')
+    expect(queries[1].values[2]).toBe(2)
+  })
+
+  it('retries transient writes independently with exponential jittered backoff', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    const transientError = Object.assign(new Error('connection dropped'), { code: '08006' })
+    transactionMock
+      .mockRejectedValueOnce(transientError)
+      .mockRejectedValueOnce(transientError)
+      .mockResolvedValueOnce([[], []])
+
+    const pending = persistAmaTrace(createTrace())
+
+    await vi.advanceTimersByTimeAsync(249)
+    expect(transactionMock).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(transactionMock).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(499)
+    expect(transactionMock).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(1)
+    await pending
+
+    expect(transactionMock).toHaveBeenCalledTimes(3)
+    expect(consoleErrorSpy).not.toHaveBeenCalled()
   })
 
   it('stops immediately on permanent Postgres failures and logs no trace content', async () => {
-    const writer = vi
-      .fn()
-      .mockRejectedValue(Object.assign(new Error('unique violation'), { code: '23505' }))
-    const logFailure = vi.fn()
+    transactionMock.mockRejectedValue(
+      Object.assign(new Error('unique violation'), { code: '23505' }),
+    )
     const trace = createTrace()
 
-    await persistAmaTrace(trace, {
-      writer,
-      sleep: vi.fn(),
-      logFailure,
-    })
+    await persistAmaTrace(trace)
 
-    expect(writer).toHaveBeenCalledTimes(1)
-    expect(logFailure).toHaveBeenCalledWith({
+    expect(transactionMock).toHaveBeenCalledTimes(1)
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1)
+    const rawLog = String(consoleErrorSpy.mock.calls[0]?.[0])
+    expect(JSON.parse(rawLog)).toEqual({
       event: 'ama_trace_write_failed',
       traceId: trace.id,
       attemptCount: 1,
@@ -544,26 +570,24 @@ describe('AMA trace persistence', () => {
       errorCode: '23505',
       environment: 'test',
     })
-    expect(JSON.stringify(logFailure.mock.calls)).not.toContain('server-only tool result')
-    expect(JSON.stringify(logFailure.mock.calls)).not.toContain('How did you build this site?')
+    expect(rawLog).not.toContain('server-only tool result')
+    expect(rawLog).not.toContain('How did you build this site?')
   })
 
   it('logs once after three exhausted transient attempts', async () => {
-    const writer = vi
-      .fn()
-      .mockRejectedValue(Object.assign(new Error('service unavailable'), { status: 503 }))
-    const logFailure = vi.fn()
+    vi.useFakeTimers()
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    transactionMock.mockRejectedValue(
+      Object.assign(new Error('service unavailable'), { status: 503 }),
+    )
 
-    await persistAmaTrace(createTrace(), {
-      writer,
-      sleep: vi.fn().mockResolvedValue(undefined),
-      random: () => 0,
-      logFailure,
-    })
+    const pending = persistAmaTrace(createTrace())
+    await vi.runAllTimersAsync()
+    await pending
 
-    expect(writer).toHaveBeenCalledTimes(3)
-    expect(logFailure).toHaveBeenCalledTimes(1)
-    expect(logFailure).toHaveBeenCalledWith(
+    expect(transactionMock).toHaveBeenCalledTimes(3)
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(consoleErrorSpy.mock.calls[0]?.[0]))).toEqual(
       expect.objectContaining({
         event: 'ama_trace_write_failed',
         attemptCount: 3,
@@ -571,25 +595,61 @@ describe('AMA trace persistence', () => {
     )
   })
 
-  it('aborts and retries writes that exceed the per-attempt timeout', async () => {
-    const writer = vi.fn(
-      (_trace: AmaTracePayload, signal: AbortSignal) =>
-        new Promise<void>((_, reject) => {
+  it('defaults the per-attempt timeout to 6,000 ms for Neon cold starts and retries timed-out writes up to 3 attempts', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+
+    let coldStartSignal: AbortSignal | undefined
+    transactionMock.mockImplementationOnce(
+      (_queries: unknown, options: { fetchOptions: { signal: AbortSignal } }) =>
+        new Promise((resolve, reject) => {
+          coldStartSignal = options.fetchOptions.signal
+          const timer = setTimeout(() => resolve([[], []]), 3_600)
+          coldStartSignal.addEventListener('abort', () => {
+            clearTimeout(timer)
+            reject(new DOMException('aborted', 'AbortError'))
+          })
+        }),
+    )
+
+    const coldStartWrite = persistAmaTrace(createTrace())
+    await vi.advanceTimersByTimeAsync(3_600)
+    await coldStartWrite
+
+    expect(transactionMock).toHaveBeenCalledTimes(1)
+    expect(coldStartSignal?.aborted).toBe(false)
+    expect(consoleErrorSpy).not.toHaveBeenCalled()
+
+    transactionMock.mockReset()
+    const hangingSignals: AbortSignal[] = []
+    transactionMock.mockImplementation(
+      (_queries: unknown, options: { fetchOptions: { signal: AbortSignal } }) =>
+        new Promise((_resolve, reject) => {
+          const signal = options.fetchOptions.signal
+          hangingSignals.push(signal)
           signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
         }),
     )
-    const logFailure = vi.fn()
 
-    await persistAmaTrace(createTrace(), {
-      writer,
-      sleep: vi.fn().mockResolvedValue(undefined),
-      timeoutMs: 5,
-      logFailure,
-    })
+    const hangingWrite = persistAmaTrace(createTrace())
+    await vi.advanceTimersByTimeAsync(5_999)
+    expect(hangingSignals).toHaveLength(1)
+    expect(hangingSignals[0]?.aborted).toBe(false)
+    expect(consoleErrorSpy).not.toHaveBeenCalled()
 
-    expect(writer).toHaveBeenCalledTimes(3)
-    expect(logFailure).toHaveBeenCalledWith(
+    await vi.advanceTimersByTimeAsync(1)
+    expect(hangingSignals[0]?.aborted).toBe(true)
+
+    await vi.runAllTimersAsync()
+    await hangingWrite
+
+    expect(transactionMock).toHaveBeenCalledTimes(3)
+    expect(hangingSignals).toHaveLength(3)
+    expect(hangingSignals.every((signal) => signal.aborted)).toBe(true)
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(consoleErrorSpy.mock.calls[0]?.[0]))).toEqual(
       expect.objectContaining({
+        event: 'ama_trace_write_failed',
         attemptCount: 3,
         errorName: 'AmaTraceTimeoutError',
         errorCode: 'ETIMEDOUT',
@@ -597,127 +657,55 @@ describe('AMA trace persistence', () => {
     )
   })
 
-  it('defaults the per-attempt timeout to 6,000 ms to accommodate archived Neon cold starts', async () => {
-    vi.useFakeTimers()
-    try {
-      const logFailure = vi.fn()
-      let coldStartSignal: AbortSignal | undefined
-      const coldStartWriter = vi.fn(
-        (_trace: AmaTracePayload, signal: AbortSignal) =>
-          new Promise<void>((resolve, reject) => {
-            coldStartSignal = signal
-            const timer = setTimeout(resolve, 3_600)
-            signal.addEventListener('abort', () => {
-              clearTimeout(timer)
-              reject(new DOMException('aborted', 'AbortError'))
-            })
-          }),
-      )
-
-      const coldStartWrite = persistAmaTrace(createTrace(), {
-        writer: coldStartWriter,
-        maxAttempts: 1,
-        logFailure,
-      })
-      await vi.advanceTimersByTimeAsync(3_600)
-      await coldStartWrite
-
-      expect(coldStartWriter).toHaveBeenCalledTimes(1)
-      expect(coldStartSignal?.aborted).toBe(false)
-      expect(logFailure).not.toHaveBeenCalled()
-
-      let hangingSignal: AbortSignal | undefined
-      const hangingWriter = vi.fn(
-        (_trace: AmaTracePayload, signal: AbortSignal) =>
-          new Promise<void>((_, reject) => {
-            hangingSignal = signal
-            signal.addEventListener('abort', () =>
-              reject(new DOMException('aborted', 'AbortError')),
-            )
-          }),
-      )
-
-      const hangingWrite = persistAmaTrace(createTrace(), {
-        writer: hangingWriter,
-        maxAttempts: 1,
-        logFailure,
-      })
-      await vi.advanceTimersByTimeAsync(5_999)
-      expect(hangingSignal?.aborted).toBe(false)
-      expect(logFailure).not.toHaveBeenCalled()
-
-      await vi.advanceTimersByTimeAsync(1)
-      await hangingWrite
-
-      expect(hangingSignal?.aborted).toBe(true)
-      expect(logFailure).toHaveBeenCalledWith(
-        expect.objectContaining({
-          attemptCount: 1,
-          errorName: 'AmaTraceTimeoutError',
-          errorCode: 'ETIMEDOUT',
-        }),
-      )
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
   it('retries NeonDbError fetch and 5xx proxy failures and logs sourceError codes when exhausted', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+
     const proxyError = createNeonDbError('Server error (HTTP status 503): compute unavailable')
-    const recoveringWriter = vi
-      .fn()
-      .mockRejectedValueOnce(proxyError)
-      .mockResolvedValueOnce(undefined)
-    const sleep = vi.fn().mockResolvedValue(undefined)
-    const logFailure = vi.fn()
+    transactionMock.mockRejectedValueOnce(proxyError).mockResolvedValueOnce([[], []])
 
-    await persistAmaTrace(createTrace(), {
-      writer: recoveringWriter,
-      sleep,
-      random: () => 0,
-      logFailure,
-    })
+    const recoveringWrite = persistAmaTrace(createTrace())
+    await vi.runAllTimersAsync()
+    await recoveringWrite
 
-    expect(recoveringWriter).toHaveBeenCalledTimes(2)
-    expect(sleep).toHaveBeenCalledTimes(1)
-    expect(logFailure).not.toHaveBeenCalled()
+    expect(transactionMock).toHaveBeenCalledTimes(2)
+    expect(consoleErrorSpy).not.toHaveBeenCalled()
 
+    transactionMock.mockReset()
     const fetchError = createNeonDbError('Error connecting to database: TypeError: fetch failed', {
       sourceError: new TypeError('fetch failed', {
         cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }),
       }),
     })
-    const failingWriter = vi.fn().mockRejectedValue(fetchError)
+    transactionMock.mockRejectedValue(fetchError)
 
-    await persistAmaTrace(createTrace(), {
-      writer: failingWriter,
-      sleep: vi.fn().mockResolvedValue(undefined),
-      random: () => 0,
-      logFailure,
-    })
+    const failingWrite = persistAmaTrace(createTrace())
+    await vi.runAllTimersAsync()
+    await failingWrite
 
-    expect(failingWriter).toHaveBeenCalledTimes(3)
-    expect(logFailure).toHaveBeenCalledWith(
+    expect(transactionMock).toHaveBeenCalledTimes(3)
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(consoleErrorSpy.mock.calls[0]?.[0]))).toEqual(
       expect.objectContaining({
+        event: 'ama_trace_write_failed',
         attemptCount: 3,
         errorName: 'NeonDbError',
         errorCode: 'ECONNRESET',
       }),
     )
 
-    logFailure.mockClear()
-    const authWriter = vi
-      .fn()
-      .mockRejectedValue(createNeonDbError('Server error (HTTP status 401): unauthorized'))
-    await persistAmaTrace(createTrace(), {
-      writer: authWriter,
-      sleep: vi.fn(),
-      logFailure,
-    })
+    consoleErrorSpy.mockClear()
+    transactionMock.mockReset()
+    transactionMock.mockRejectedValue(
+      createNeonDbError('Server error (HTTP status 401): unauthorized'),
+    )
+    await persistAmaTrace(createTrace())
 
-    expect(authWriter).toHaveBeenCalledTimes(1)
-    expect(logFailure).toHaveBeenCalledWith(
+    expect(transactionMock).toHaveBeenCalledTimes(1)
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(consoleErrorSpy.mock.calls[0]?.[0]))).toEqual(
       expect.objectContaining({
+        event: 'ama_trace_write_failed',
         attemptCount: 1,
         errorName: 'NeonDbError',
         errorCode: null,
@@ -725,45 +713,10 @@ describe('AMA trace persistence', () => {
     )
   })
 
-  it('handles missing configuration and the kill switch without throwing', async () => {
-    const originalDatabaseUrl = process.env.DATABASE_URL
-    const logFailure = vi.fn()
-    delete process.env.DATABASE_URL
-
-    try {
-      await expect(
-        persistAmaTrace(createTrace(), {
-          logFailure,
-        }),
-      ).resolves.toBeUndefined()
-      expect(logFailure).toHaveBeenCalledWith(
-        expect.objectContaining({
-          attemptCount: 0,
-          errorCode: 'AMA_TRACE_DATABASE_URL_MISSING',
-        }),
-      )
-
-      logFailure.mockClear()
-      await expect(
-        persistAmaTrace(createTrace(), {
-          enabled: false,
-          logFailure,
-        }),
-      ).resolves.toBeUndefined()
-      expect(logFailure).not.toHaveBeenCalled()
-    } finally {
-      if (originalDatabaseUrl === undefined) {
-        delete process.env.DATABASE_URL
-      } else {
-        process.env.DATABASE_URL = originalDatabaseUrl
-      }
-    }
-  })
-
   it.each([
     [Object.assign(new Error('network'), { code: 'ECONNRESET' }), true],
     [Object.assign(new Error('request timeout'), { statusCode: 408 }), true],
-    [Object.assign(new Error('rate limit'), { status: 429 }), true],
+    [Object.assign(new Error('rate limit'), { statusCode: 429 }), true],
     [Object.assign(new Error('rollback'), { code: '40001' }), true],
     [Object.assign(new Error('locked'), { code: '55P03' }), true],
     [Object.assign(new Error('restart'), { code: '57P02' }), true],
@@ -807,41 +760,53 @@ describe('AMA trace persistence', () => {
     [Object.assign(new Error('authentication'), { code: '28P01' }), false],
     [Object.assign(new Error('constraint'), { code: '23503' }), false],
     [Object.assign(new Error('schema'), { code: '42P01' }), false],
-  ])('classifies retryability for %#', (error, expected) => {
-    expect(isRetryableAmaTraceError(error)).toBe(expected)
+  ])('classifies retryability for %#', async (error, expectedRetryable) => {
+    vi.useFakeTimers()
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    transactionMock.mockRejectedValueOnce(error).mockResolvedValueOnce([[], []])
+
+    const pending = persistAmaTrace(createTrace())
+    await vi.runAllTimersAsync()
+    await pending
+
+    expect(transactionMock).toHaveBeenCalledTimes(expectedRetryable ? 2 : 1)
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(expectedRetryable ? 0 : 1)
   })
 
-  it('guards against cycles when traversing cause and sourceError chains', () => {
+  it('guards against cycles when traversing cause and sourceError chains', async () => {
     const first = new Error('outer') as Error & { cause?: unknown; sourceError?: unknown }
     const second = new Error('inner') as Error & { cause?: unknown; sourceError?: unknown }
     first.sourceError = second
     second.cause = first
+    transactionMock.mockRejectedValueOnce(first).mockResolvedValueOnce([[], []])
 
-    expect(isRetryableAmaTraceError(first)).toBe(false)
+    await persistAmaTrace(createTrace())
+
+    expect(transactionMock).toHaveBeenCalledTimes(1)
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1)
   })
 
   it('emits PII-free ama_trace_write_succeeded structured JSON logs with attempt and durationMs', async () => {
-    let clock = 1_000
-    const now = () => {
-      clock += 42
-      return clock
-    }
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000)
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    vi.stubEnv('DATABASE_URL', 'postgresql://user:super-secret-pass@db.example/neondb')
     const transientError = Object.assign(new Error('transient'), { code: '08006' })
-    const writer = vi.fn().mockRejectedValueOnce(transientError).mockResolvedValueOnce(undefined)
-    const secretDatabaseUrl = 'postgresql://user:super-secret-pass@db.example/neondb'
+    transactionMock.mockRejectedValueOnce(transientError).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          setTimeout(() => resolve([[], []]), 42)
+        }),
+    )
     const trace = createTrace({
       provider: 'openai',
       deploymentEnvironment: 'production',
       finishReason: 'stop',
     })
 
-    await persistAmaTrace(trace, {
-      databaseUrl: secretDatabaseUrl,
-      writer,
-      sleep: vi.fn().mockResolvedValue(undefined),
-      random: () => 0,
-      now,
-    })
+    const pending = persistAmaTrace(trace)
+    await vi.runAllTimersAsync()
+    await pending
 
     expect(consoleInfoSpy).toHaveBeenCalledTimes(1)
     const rawLog = String(consoleInfoSpy.mock.calls[0]?.[0])
@@ -849,7 +814,7 @@ describe('AMA trace persistence', () => {
       event: 'ama_trace_write_succeeded',
       traceId: trace.id,
       attempt: 2,
-      durationMs: 42,
+      durationMs: 292,
       provider: 'openai',
       deploymentEnvironment: 'production',
       finishReason: 'stop',
@@ -862,59 +827,52 @@ describe('AMA trace persistence', () => {
   })
 
   it('emits PII-free ama_trace_skipped structured JSON logs when disabled or missing DATABASE_URL', async () => {
-    const originalEnabled = process.env.AMA_TRACE_LOGGING_ENABLED
-    const originalDatabaseUrl = process.env.DATABASE_URL
-    const logFailure = vi.fn()
     const trace = createTrace({
       deploymentEnvironment: 'preview',
     })
 
-    try {
-      process.env.AMA_TRACE_LOGGING_ENABLED = '0'
-      await persistAmaTrace(trace, { logFailure })
+    vi.stubEnv('AMA_TRACE_LOGGING_ENABLED', '0')
+    await expect(persistAmaTrace(trace)).resolves.toBeUndefined()
 
-      expect(consoleInfoSpy).toHaveBeenCalledTimes(1)
-      const disabledRawLog = String(consoleInfoSpy.mock.calls[0]?.[0])
-      expect(JSON.parse(disabledRawLog)).toEqual({
-        event: 'ama_trace_skipped',
-        traceId: trace.id,
-        reason: 'disabled',
-        deploymentEnvironment: 'preview',
-      })
-      expect(disabledRawLog).not.toContain('How did you build this site?')
-      expect(disabledRawLog).not.toContain('I built it with Next.js.')
-      expect(logFailure).not.toHaveBeenCalled()
+    expect(consoleInfoSpy).toHaveBeenCalledTimes(1)
+    const disabledRawLog = String(consoleInfoSpy.mock.calls[0]?.[0])
+    expect(JSON.parse(disabledRawLog)).toEqual({
+      event: 'ama_trace_skipped',
+      traceId: trace.id,
+      reason: 'disabled',
+      deploymentEnvironment: 'preview',
+    })
+    expect(disabledRawLog).not.toContain('How did you build this site?')
+    expect(disabledRawLog).not.toContain('I built it with Next.js.')
+    expect(consoleErrorSpy).not.toHaveBeenCalled()
+    expect(transactionMock).not.toHaveBeenCalled()
 
-      delete process.env.AMA_TRACE_LOGGING_ENABLED
-      delete process.env.DATABASE_URL
-      consoleInfoSpy.mockClear()
-      consoleWarnSpy.mockClear()
+    vi.stubEnv('AMA_TRACE_LOGGING_ENABLED', '')
+    vi.stubEnv('DATABASE_URL', '')
+    consoleInfoSpy.mockClear()
+    consoleWarnSpy.mockClear()
 
-      await persistAmaTrace(trace, { logFailure })
+    await expect(persistAmaTrace(trace)).resolves.toBeUndefined()
 
-      expect(consoleWarnSpy).toHaveBeenCalledTimes(1)
-      const missingUrlRawLog = String(consoleWarnSpy.mock.calls[0]?.[0])
-      expect(JSON.parse(missingUrlRawLog)).toEqual({
-        event: 'ama_trace_skipped',
-        traceId: trace.id,
-        reason: 'missing_database_url',
-        deploymentEnvironment: 'preview',
-      })
-      expect(missingUrlRawLog).not.toContain('How did you build this site?')
-      expect(missingUrlRawLog).not.toContain('I built it with Next.js.')
-      expect(logFailure).toHaveBeenCalledTimes(1)
-    } finally {
-      if (originalEnabled === undefined) {
-        delete process.env.AMA_TRACE_LOGGING_ENABLED
-      } else {
-        process.env.AMA_TRACE_LOGGING_ENABLED = originalEnabled
-      }
-
-      if (originalDatabaseUrl === undefined) {
-        delete process.env.DATABASE_URL
-      } else {
-        process.env.DATABASE_URL = originalDatabaseUrl
-      }
-    }
+    expect(consoleWarnSpy).toHaveBeenCalledTimes(1)
+    const missingUrlRawLog = String(consoleWarnSpy.mock.calls[0]?.[0])
+    expect(JSON.parse(missingUrlRawLog)).toEqual({
+      event: 'ama_trace_skipped',
+      traceId: trace.id,
+      reason: 'missing_database_url',
+      deploymentEnvironment: 'preview',
+    })
+    expect(missingUrlRawLog).not.toContain('How did you build this site?')
+    expect(missingUrlRawLog).not.toContain('I built it with Next.js.')
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(consoleErrorSpy.mock.calls[0]?.[0]))).toEqual({
+      event: 'ama_trace_write_failed',
+      traceId: trace.id,
+      attemptCount: 0,
+      errorName: 'AmaTraceConfigurationError',
+      errorCode: 'AMA_TRACE_DATABASE_URL_MISSING',
+      environment: 'preview',
+    })
+    expect(transactionMock).not.toHaveBeenCalled()
   })
 })

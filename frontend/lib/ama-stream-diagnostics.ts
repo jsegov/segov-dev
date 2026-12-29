@@ -1,6 +1,6 @@
 import type { UIMessage } from 'ai'
 
-export const AMA_ERROR_TOKEN_PREFIX = 'AMA_ERROR:'
+const AMA_ERROR_TOKEN_PREFIX = 'AMA_ERROR:'
 export const AMA_ERROR_KIND_HEADER = 'X-Ama-Error-Kind'
 
 export const AMA_STREAM_ERROR_KINDS = [
@@ -424,8 +424,4 @@ export function summarizeAmaUiMessage(message: UIMessage) {
     textLength: text.length,
     trimmedTextLength: text.trim().length,
   }
-}
-
-export function getAmaStreamErrorType(error: unknown): string {
-  return getAmaStreamErrorDetails(error).errorType
 }
