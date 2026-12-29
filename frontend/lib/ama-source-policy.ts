@@ -8,7 +8,7 @@ export const AMA_CONTEXT_TOOL_NAMES = [
 ] as const
 
 export type AmaContextToolName = (typeof AMA_CONTEXT_TOOL_NAMES)[number]
-export type AmaRetrievalStatus = 'found' | 'no_match' | 'empty' | 'unavailable'
+type AmaRetrievalStatus = 'found' | 'no_match' | 'empty' | 'unavailable'
 const SOURCE_KINDS = {
   get_public_site_content: 'public_site',
   get_resume: 'resume',
@@ -38,7 +38,7 @@ export function describeAmaSourceResult<
   }
 }
 
-export interface AmaSourcePlan {
+interface AmaSourcePlan {
   requiredTools: AmaContextToolName[]
   needsPublicLinks: boolean
   // An underspecified comparison remains model-routed instead of prematurely
@@ -65,7 +65,7 @@ const EXCLUSION_CLAUSE_PATTERN = new RegExp(
     `|\\bwithout\\s+(?:mentioning|discussing|revealing|disclosing|answering|listing|including|calling|searching|using|sharing|showing|naming|explaining|describing|talking\\s+about|checking|fetching|retrieving|looking\\s+up)\\b`,
 )
 
-export function getAmaSourcePlan(messages: ModelMessage[]): AmaSourcePlan {
+function getAmaSourcePlan(messages: ModelMessage[]): AmaSourcePlan {
   // Plan from this request, never earlier answers, tool text, or client claims
   // that a source has already been consulted. Quoted examples are not intents.
   const clauses = latestUserText(messages)
@@ -196,7 +196,7 @@ export interface AmaSourceStep {
   content?: Array<{ type: string; toolCallId?: string; toolName?: string }>
 }
 
-export function getAmaSourceLedger(steps: AmaSourceStep[]) {
+function getAmaSourceLedger(steps: AmaSourceStep[]) {
   const ledger = new Map<AmaContextToolName, AmaRetrievalStatus>()
   for (const step of steps) {
     for (const result of step.toolResults ?? []) {

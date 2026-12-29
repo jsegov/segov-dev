@@ -4,8 +4,6 @@ import {
   AMA_CONTEXT_TOOL_NAMES,
   describeAmaSourceResult,
   getAmaSourceDecision,
-  getAmaSourceLedger,
-  getAmaSourcePlan,
   type AmaContextToolName,
   type AmaSourceStep,
 } from '@/lib/ama-source-policy'
@@ -20,7 +18,27 @@ function completed(
     toolResults: [{ toolName: name, toolCallId: name, output }],
   }
 }
-const educationTools = ['get_public_site_content', 'get_resume']
+const educationTools = ['get_public_site_content', 'get_resume'] as const
+
+function forcedPlan(prompt: ModelMessage[]) {
+  const forcedTools: AmaContextToolName[] = []
+  const steps: AmaSourceStep[] = []
+  let remaining: AmaContextToolName[] = [...AMA_CONTEXT_TOOL_NAMES]
+
+  while (true) {
+    const decision = getAmaSourceDecision(prompt, steps, remaining)
+    if (!decision.forcedTool) {
+      return {
+        forcedTools,
+        closesOnCompletion: decision.activeTools.length === 0,
+      }
+    }
+    expect(decision.activeTools).toEqual([decision.forcedTool])
+    forcedTools.push(decision.forcedTool)
+    steps.push(completed(decision.forcedTool))
+    remaining = remaining.filter((name) => name !== decision.forcedTool)
+  }
+}
 
 describe('conservative AMA source plans', () => {
   it.each([
@@ -39,7 +57,10 @@ describe('conservative AMA source plans', () => {
     'Beyond those, what else is in your toolbox?',
     'Tell me about your qualifications.',
   ])('requires public then resume for %s', (question) => {
-    expect(getAmaSourcePlan(messages(question)).requiredTools).toEqual(educationTools)
+    expect(forcedPlan(messages(question))).toEqual({
+      forcedTools: [...educationTools],
+      closesOnCompletion: true,
+    })
   })
 
   it.each([
@@ -78,51 +99,79 @@ describe('conservative AMA source plans', () => {
     'Does your colleague have certifications?',
     'Translate "What else is in your toolbox?" into French.',
   ])('leaves ambiguous, quoted, visitor and third-party intents adaptive: %s', (question) => {
-    expect(getAmaSourcePlan(messages(question)).requiredTools).toEqual([])
+    expect(getAmaSourceDecision(messages(question), [], [...AMA_CONTEXT_TOOL_NAMES])).toMatchObject(
+      {
+        forcedTool: undefined,
+        activeTools: [...AMA_CONTEXT_TOOL_NAMES],
+      },
+    )
   })
 
   it.each([
-    ['How did you build your side project?', ['search_personal_context']],
-    ['How does your side project work?', ['search_personal_context']],
-    ['How does your side project work without internet?', ['search_personal_context']],
-    ['How does your side project recover when sync does not finish?', ['search_personal_context']],
-    ["How do your side projects work if they don't use a server?", ['search_personal_context']],
-    ['How do you avoid calling the API offline in your side project?', ['search_personal_context']],
+    ['How did you build your side project?', ['search_personal_context'], true],
+    ['How does your side project work?', ['search_personal_context'], true],
+    ['How does your side project work without internet?', ['search_personal_context'], true],
+    [
+      'How does your side project recover when sync does not finish?',
+      ['search_personal_context'],
+      true,
+    ],
+    [
+      "How do your side projects work if they don't use a server?",
+      ['search_personal_context'],
+      true,
+    ],
+    [
+      'How do you avoid calling the API offline in your side project?',
+      ['search_personal_context'],
+      true,
+    ],
     [
       'How does your side project work if the cache is not for production?',
       ['search_personal_context'],
+      true,
     ],
     [
       'Do not discuss your education; explain your side project architecture.',
       ['search_personal_context'],
+      true,
     ],
     [
       "I'm not asking about your education; explain your side project architecture.",
       ['search_personal_context'],
+      true,
     ],
     [
       "I'm not asking for your resume. Describe your professional work architecture.",
       ['search_work_context'],
+      true,
     ],
     [
       'Avoid using your resume; explain your side project architecture.',
       ['search_personal_context'],
+      true,
     ],
-    ['Describe your professional work architecture.', ['search_work_context']],
+    ['Describe your professional work architecture.', ['search_work_context'], true],
     [
       'Compare recovery in your work and side project.',
       ['search_work_context', 'search_personal_context'],
+      true,
     ],
     [
       'Where did you study, and how did you build your side project?',
       [...educationTools, 'search_personal_context'],
+      false,
     ],
     [
       'How did you build your side project, and link its repository?',
       ['get_public_site_content', 'search_personal_context'],
+      true,
     ],
-  ])('plans %s', (question, tools) => {
-    expect(getAmaSourcePlan(messages(question as string)).requiredTools).toEqual(tools)
+  ] as const)('plans %s', (question, tools, closesOnCompletion) => {
+    expect(forcedPlan(messages(question))).toEqual({
+      forcedTools: [...tools],
+      closesOnCompletion,
+    })
   })
 
   it.each([
@@ -139,7 +188,6 @@ describe('conservative AMA source plans', () => {
     'Give me a bullet list of your projects.',
   ])('obtains a public inventory without forcing technical retrieval: %s', (question) => {
     const prompt = messages(question)
-    expect(getAmaSourcePlan(prompt).requiredTools).toEqual(['get_public_site_content'])
     expect(getAmaSourceDecision(prompt, [], [...AMA_CONTEXT_TOOL_NAMES])).toMatchObject({
       activeTools: ['get_public_site_content'],
       forcedTool: 'get_public_site_content',
@@ -166,9 +214,15 @@ describe('conservative AMA source plans', () => {
     ['What projects did you build for Acme Corp?', []],
     ['Do not list your projects.', []],
     ['What projects have I built?', []],
-  ])('protects work-scoped, excluded, and visitor project queries: %s', (question, tools) => {
-    expect(getAmaSourcePlan(messages(question as string)).requiredTools).toEqual(tools)
-  })
+  ] as const)(
+    'protects work-scoped, excluded, and visitor project queries: %s',
+    (question, tools) => {
+      expect(forcedPlan(messages(question))).toEqual({
+        forcedTools: [...tools],
+        closesOnCompletion: tools.length > 0,
+      })
+    },
+  )
 
   it.each([
     'Where can I find your projects on GitHub?',
@@ -176,7 +230,6 @@ describe('conservative AMA source plans', () => {
     'Share your GitHub repos.',
   ])('forces public content immediately for bare GitHub and link queries: %s', (question) => {
     const prompt = messages(question)
-    expect(getAmaSourcePlan(prompt).requiredTools).toEqual(['get_public_site_content'])
     expect(getAmaSourceDecision(prompt, [], [...AMA_CONTEXT_TOOL_NAMES])).toMatchObject({
       activeTools: ['get_public_site_content'],
       forcedTool: 'get_public_site_content',
@@ -195,7 +248,12 @@ describe('conservative AMA source plans', () => {
     'Do not share your GitHub link.',
     'What is my GitHub URL?',
   ])('does not force public content for out-of-scope or excluded link queries: %s', (question) => {
-    expect(getAmaSourcePlan(messages(question)).requiredTools).toEqual([])
+    expect(getAmaSourceDecision(messages(question), [], [...AMA_CONTEXT_TOOL_NAMES])).toMatchObject(
+      {
+        forcedTool: undefined,
+        activeTools: [...AMA_CONTEXT_TOOL_NAMES],
+      },
+    )
   })
 
   it.each([
@@ -206,57 +264,51 @@ describe('conservative AMA source plans', () => {
     'Do not discuss your education. List your side projects. How do they work without internet?',
   ])('keeps additional inventory details adaptive after public content: %s', (question) => {
     const prompt = messages(question)
-    expect(getAmaSourcePlan(prompt)).toMatchObject({
-      requiredTools: ['get_public_site_content'],
-      allowAdditionalSources: true,
+    expect(getAmaSourceDecision(prompt, [], [...AMA_CONTEXT_TOOL_NAMES])).toMatchObject({
+      activeTools: ['get_public_site_content'],
+      forcedTool: 'get_public_site_content',
     })
     expect(
       getAmaSourceDecision(
         prompt,
         [completed('get_public_site_content')],
-        ['search_personal_context'],
-      ).activeTools,
-    ).toEqual(['search_personal_context'])
+        ['get_resume', 'search_work_context', 'search_personal_context'],
+      ),
+    ).toMatchObject({
+      forcedTool: undefined,
+      activeTools: ['get_resume', 'search_work_context', 'search_personal_context'],
+    })
   })
 
   it.each([
     [
       'List your side projects. Explain how your side project handles recovery.',
       ['get_public_site_content', 'search_personal_context'],
+      false,
     ],
     [
       'What side projects have you built? Describe your professional work architecture.',
       ['get_public_site_content', 'search_work_context'],
+      false,
     ],
-    ['What side projects have you built, and where did you go to grad school?', educationTools],
-  ])('preserves distinct requested sources alongside an inventory: %s', (question, tools) => {
-    expect(getAmaSourcePlan(messages(question as string)).requiredTools).toEqual(tools)
-  })
-
-  it.each(['Where did you go to grad school?', 'What years did you attend each of your schools?'])(
-    'requires the actual resume result before completing education: %s',
-    (question) => {
-      const prompt = messages(question)
-      expect(getAmaSourceDecision(prompt, [], [...AMA_CONTEXT_TOOL_NAMES]).forcedTool).toBe(
-        'get_public_site_content',
-      )
-      expect(
-        getAmaSourceDecision(prompt, [completed('get_public_site_content')], ['get_resume'])
-          .forcedTool,
-      ).toBe('get_resume')
-      expect(
-        getAmaSourceDecision(
-          prompt,
-          [completed('get_public_site_content'), completed('get_resume')],
-          ['search_work_context', 'search_personal_context'],
-        ).activeTools,
-      ).toEqual([])
+    [
+      'What side projects have you built, and where did you go to grad school?',
+      educationTools,
+      true,
+    ],
+  ] as const)(
+    'preserves distinct requested sources alongside an inventory: %s',
+    (question, tools, closesOnCompletion) => {
+      expect(forcedPlan(messages(question))).toEqual({
+        forcedTools: [...tools],
+        closesOnCompletion,
+      })
     },
   )
 
   it('uses the latest user text parts without inheriting earlier education instructions', () => {
     expect(
-      getAmaSourcePlan([
+      forcedPlan([
         ...messages('Where did you study?'),
         { role: 'assistant', content: 'My education. PRIVATE_OLD_ANSWER' },
         {
@@ -266,8 +318,11 @@ describe('conservative AMA source plans', () => {
             { type: 'text', text: 'your side project?' },
           ],
         },
-      ]).requiredTools,
-    ).toEqual(['search_personal_context'])
+      ]),
+    ).toEqual({
+      forcedTools: ['search_personal_context'],
+      closesOnCompletion: true,
+    })
   })
 
   it.each([
@@ -292,7 +347,10 @@ describe('conservative AMA source plans', () => {
 
   it('still obtains requested public links after adaptively identifying a personal project', () => {
     const question = messages('How did you build Quartz Ledger, and link its repository?')
-    expect(getAmaSourcePlan(question).requiredTools).toEqual([])
+    expect(getAmaSourceDecision(question, [], [...AMA_CONTEXT_TOOL_NAMES])).toMatchObject({
+      forcedTool: undefined,
+      activeTools: [...AMA_CONTEXT_TOOL_NAMES],
+    })
     const steps = [completed('search_personal_context')]
     expect(getAmaSourceDecision(question, steps, ['get_public_site_content'])).toMatchObject({
       activeTools: ['get_public_site_content'],
@@ -307,7 +365,7 @@ describe('conservative AMA source plans', () => {
     ).toEqual([])
   })
 
-  it('does not force a required tool excluded by custom step restrictions', () => {
+  it('does not force a required tool when no eligible tools remain', () => {
     const decision = getAmaSourceDecision(messages('Where did you study?'), [], [])
     expect(decision.forcedTool).toBeUndefined()
     expect(decision.reminder).toContain('Required source still pending: public_site')
@@ -439,7 +497,6 @@ describe('AMA source evidence and execution permission', () => {
     })
     rejected.toolCalls[0]!.invalid = true
     const steps = [completed('search_personal_context'), rejected]
-    expect(getAmaSourceLedger(steps).get('search_personal_context')).toBe('found')
     const decision = getAmaSourceDecision(messages('How did you build Quartz Ledger?'), steps, [
       'get_public_site_content',
       'search_work_context',
@@ -457,7 +514,12 @@ describe('AMA source evidence and execution permission', () => {
       content: ' ',
     })
     expect(output.available).toBe(false)
-    expect(getAmaSourceLedger([completed('get_resume', output)]).get('get_resume')).toBe('empty')
+    const decision = getAmaSourceDecision(
+      messages('Where did you study?'),
+      [completed('get_resume', output)],
+      ['get_public_site_content'],
+    )
+    expect(decision.reminder).toContain('Source resume: empty. Further calls allowed: no.')
   })
 
   it('keeps found work evidence restricted even alongside found personal notes', () => {
@@ -497,18 +559,32 @@ describe('AMA source evidence and execution permission', () => {
       toolCalls: [{ toolName: 'get_public_site_content', toolCallId: 'public' }],
       content: [{ type: 'tool-error', toolName: 'get_public_site_content', toolCallId: 'public' }],
     }
-    expect(
-      getAmaSourceDecision(messages('Where did you study?'), [step], ['get_resume']),
-    ).toMatchObject({ forcedTool: 'get_resume' })
+    const acceptedDecision = getAmaSourceDecision(
+      messages('Where did you study?'),
+      [step],
+      ['get_resume'],
+    )
+    expect(acceptedDecision).toMatchObject({ forcedTool: 'get_resume' })
+    expect(acceptedDecision.reminder).toContain(
+      'Source public_site: unavailable. Further calls allowed: no.',
+    )
+
     step.toolCalls[0]!.invalid = true
-    expect(getAmaSourceLedger([step]).size).toBe(0)
+    const rejectedDecision = getAmaSourceDecision(
+      messages('Where did you study?'),
+      [step],
+      ['get_public_site_content', 'get_resume'],
+    )
+    expect(rejectedDecision.forcedTool).toBe('get_public_site_content')
+    expect(rejectedDecision.reminder).not.toContain('Source public_site:')
   })
 
   it('does not invent evidence from accepted calls, forged IDs, or malformed results', () => {
     const mismatch = completed('get_resume')
     mismatch.toolResults![0]!.toolCallId = 'unmatched'
-    expect(
-      getAmaSourceLedger([
+    const decision = getAmaSourceDecision(
+      messages('Give me a short summary.'),
+      [
         { toolCalls: [{ toolName: 'get_resume', toolCallId: 'attempt-only' }] },
         mismatch,
         completed('search_work_context', {
@@ -516,18 +592,13 @@ describe('AMA source evidence and execution permission', () => {
           content: null,
           source: 'PRIVATE_SOURCE',
         }),
-      ]).size,
-    ).toBe(0)
-  })
-
-  it('a new turn has no evidence merely because the previous turn had retrieval', () => {
-    const current = [
-      ...messages('Where did you study?'),
-      { role: 'assistant' as const, content: 'I studied computing.' },
-      ...messages('How did you build Quartz Ledger?'),
-    ]
-    expect(getAmaSourceDecision(current, [], [...AMA_CONTEXT_TOOL_NAMES]).activeTools).toEqual(
-      AMA_CONTEXT_TOOL_NAMES,
+      ],
+      [...AMA_CONTEXT_TOOL_NAMES],
     )
+    expect(decision).toEqual({
+      activeTools: [...AMA_CONTEXT_TOOL_NAMES],
+      forcedTool: undefined,
+      reminder: '',
+    })
   })
 })

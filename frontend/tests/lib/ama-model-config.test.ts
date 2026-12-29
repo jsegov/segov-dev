@@ -4,7 +4,6 @@ import {
   createAmaInferenceModelConfig,
   DEFAULT_AMA_CHAT_MODEL,
   getAmaModelConfig,
-  parseAmaInferenceBaseUrl,
   parseAmaInferenceHeaders,
   parseAmaReasoningEffort,
   resolveAmaLanguageModel,
@@ -142,14 +141,36 @@ describe('getAmaModelConfig', () => {
     expect(() => getAmaModelConfig()).toThrow(AmaModelConfigurationError)
   })
 
-  it('accepts trimmed http and https AMA_INFERENCE_BASE_URL values', () => {
-    expect(parseAmaInferenceBaseUrl('  http://localhost:8000/v1  ', 'VAR')).toBe(
-      'http://localhost:8000/v1',
-    )
-    expect(parseAmaInferenceBaseUrl('https://inference.example.com/v1', 'VAR')).toBe(
-      'https://inference.example.com/v1',
-    )
-    expect(parseAmaInferenceBaseUrl('   ', 'VAR')).toBeUndefined()
+  it('accepts trimmed http and https AMA_INFERENCE_BASE_URL values and rejects blank or invalid baseURLs', () => {
+    process.env.AMA_DEPLOYMENT_MODEL = 'ama'
+    process.env.AMA_INFERENCE_BASE_URL = '  http://localhost:8000/v1  '
+    expect(getAmaModelConfig()).toEqual({
+      model: 'ama',
+      inference: { baseURL: 'http://localhost:8000/v1' },
+    })
+
+    expect(
+      createAmaInferenceModelConfig({
+        model: 'ama',
+        baseURL: '  https://inference.example.com/v1  ',
+      }),
+    ).toEqual({
+      model: 'ama',
+      inference: { baseURL: 'https://inference.example.com/v1' },
+    })
+
+    process.env.AMA_INFERENCE_BASE_URL = '   '
+    expect(getAmaModelConfig()).toEqual({
+      model: DEFAULT_AMA_CHAT_MODEL,
+    })
+
+    expect(() =>
+      createAmaInferenceModelConfig({
+        model: 'ama',
+        baseURL: '   ',
+      }),
+    ).toThrow(AmaModelConfigurationError)
+
     expect(() =>
       createAmaInferenceModelConfig({
         model: 'ama',
@@ -244,15 +265,37 @@ describe('resolveAmaLanguageModel', () => {
     })
   })
 
-  it('builds an inference model with AMA_INFERENCE_HEADERS set', () => {
+  it('forwards parsed AMA_INFERENCE_HEADERS on outgoing inference requests', async () => {
+    const capturedHeaders: Array<HeadersInit | undefined> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url, init?: RequestInit) => {
+        capturedHeaders.push(init?.headers)
+        return Response.json({
+          choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+        })
+      }),
+    )
+
     process.env.AMA_INFERENCE_HEADERS = '{"Modal-Key":"wk-abc","Modal-Secret":"ws-def"}'
 
     const model = resolveAmaLanguageModel({
       model: 'ama',
       inference: { baseURL: 'https://example.modal.run/v1' },
     })
+    if (typeof model === 'string' || model.specificationVersion !== 'v3') {
+      throw new Error('Expected v3 inference model')
+    }
+
+    await model.doGenerate({
+      prompt: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    })
 
     expect(model).toMatchObject({ modelId: 'ama' })
+    expect(capturedHeaders).toHaveLength(1)
+    const headers = new Headers(capturedHeaders[0])
+    expect(headers.get('modal-key')).toBe('wk-abc')
+    expect(headers.get('modal-secret')).toBe('ws-def')
   })
 
   it('surfaces malformed AMA_INFERENCE_HEADERS at resolution time', () => {

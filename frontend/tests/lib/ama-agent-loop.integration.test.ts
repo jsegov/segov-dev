@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { InvalidToolInputError, NoSuchToolError, stepCountIs } from 'ai'
+import { InvalidToolInputError, NoSuchToolError, stepCountIs, type ModelMessage } from 'ai'
 import { MockLanguageModelV3 } from 'ai/test'
 import type { AmaAgentSettings, CreateAmaAgentOptions } from '@/lib/ama-agent'
 import type { AmaModelConfig } from '@/lib/ama-model-config'
@@ -173,6 +173,9 @@ describe('AMA agent retrieval loop', () => {
         `${STEP_REMINDER_PREFIX}search_personal_context. Do not call them again.`,
       ])
       expect(systemInstructions(callIndex)).toContain(
+        'No more tools are available. Answer using the existing results',
+      )
+      expect(systemInstructions(callIndex)).toContain(
         'Source personal: found. Further calls allowed: no.',
       )
     }
@@ -282,34 +285,6 @@ describe('AMA agent retrieval loop', () => {
     expect(searchPersonalContext.mock.calls).toEqual([['Quartz Ledger'], ['Quartz Ledger']])
   })
 
-  it('plans using the actual user messages supplied by a custom step callback', async () => {
-    setModelResponses([
-      createToolCall('public', 'get_public_site_content'),
-      createToolCall('resume', 'get_resume'),
-      createAnswer('I studied computing.'),
-    ])
-    const { createAmaAgent } = await import('@/lib/ama-agent')
-    const agent = createAmaAgent({
-      modelConfig: { model: 'openai/test-model' },
-      getPublicSiteContent: async () => publicContent(),
-      getResumeContext: async () => ({
-        available: true,
-        source: 'blob',
-        content: 'I studied computing.',
-      }),
-      prepareStep: ({ messages }) => ({
-        messages: messages.map((message) =>
-          message.role === 'user' ? { role: 'user', content: 'Where did you study?' } : message,
-        ),
-      }),
-    })
-    await agent.generate({ prompt: 'How did you build your side project?' })
-    expect(mockModel.doGenerateCalls[0]?.toolChoice).toEqual({ type: 'required' })
-    expect(availableTools(0)).toEqual(['get_public_site_content'])
-    expect(mockModel.doGenerateCalls[1]?.toolChoice).toEqual({ type: 'required' })
-    expect(availableTools(1)).toEqual(['get_resume'])
-  })
-
   it('keeps resume pending after coalescing duplicate public calls in the same step', async () => {
     const duplicate = createToolCall('public-first', 'get_public_site_content')
     duplicate.content.push(...createToolCall('public-repeat', 'get_public_site_content').content)
@@ -371,19 +346,6 @@ describe('AMA agent retrieval loop', () => {
     expect(systemInstructions(1)).toContain('Source personal: unavailable')
     expect(systemInstructions(1)).not.toContain('PRIVATE_FAILURE')
     expect(mockModel.doGenerateCalls[1]?.toolChoice).toEqual({ type: 'none' })
-  })
-
-  it('respects a custom no-tools restriction even when the source plan requires retrieval', async () => {
-    setModelResponses([createAnswer('I cannot retrieve those details in this request.')])
-    const { createAmaAgent } = await import('@/lib/ama-agent')
-    const agent = createAmaAgent({
-      modelConfig: { model: 'openai/test-model' },
-      prepareStep: () => ({ toolChoice: 'none' }),
-    })
-    await agent.generate({ prompt: 'Where did you study?' })
-    expect(availableTools(0)).toEqual([])
-    expect(mockModel.doGenerateCalls[0]?.toolChoice).toEqual({ type: 'none' })
-    expect(systemInstructions(0)).toContain('Required source still pending: public_site')
   })
 
   it('refuses to execute a hallucinated resume call before public retrieval', async () => {
@@ -768,91 +730,88 @@ describe('AMA agent retrieval loop', () => {
     expect(result.finishReason).toBe('tool-calls')
   })
 
-  it('allows the same agent to retrieve again on the next user turn', async () => {
-    setModelResponses([
-      createToolCall('public-1', 'get_public_site_content'),
-      createToolCall('resume-1', 'get_resume'),
-      createAnswer('I studied computer science.'),
-      createToolCall('public-2', 'get_public_site_content'),
-      createToolCall('resume-2', 'get_resume'),
-      createAnswer('My graduate work focused on reliable interfaces.'),
-    ])
-    const { createAmaAgent } = await import('@/lib/ama-agent')
-    const getPublicSiteContent = vi.fn(async () => publicContent())
-    const getResumeContext = vi.fn(async () => ({
-      available: true,
-      source: 'blob' as const,
-      content: 'My education and graduate research details.',
-    }))
-    const agent = createAmaAgent({
-      modelConfig: { model: 'openai/test-model' },
-      getPublicSiteContent,
-      getResumeContext,
-    })
-    const firstQuestion = 'Where did you study?'
-    const first = await agent.generate({ prompt: firstQuestion })
-    const second = await agent.generate({
-      messages: [
+  it.each(['messages', 'prompt'] as const)(
+    'allows the same agent to retrieve again on the next user turn and prunes completed-turn tool history before prepareCall (%s)',
+    async (inputField) => {
+      setModelResponses([
+        createToolCall('public-1', 'get_public_site_content'),
+        createToolCall('resume-1', 'get_resume'),
+        createAnswer('I studied computer science.'),
+        createToolCall('public-2', 'get_public_site_content'),
+        createToolCall('resume-2', 'get_resume'),
+        createAnswer('My graduate work focused on reliable interfaces.'),
+      ])
+      const { createAmaAgent } = await import('@/lib/ama-agent')
+      const getPublicSiteContent = vi.fn(async () => publicContent())
+      const getResumeContext = vi.fn(async () => ({
+        available: true,
+        source: 'blob' as const,
+        content: 'My education and graduate research details.',
+      }))
+      const prepareCall = vi.fn<NonNullable<CreateAmaAgentOptions['prepareCall']>>(
+        async (callOptions) => callOptions,
+      )
+      const agent = createAmaAgent({
+        modelConfig: { model: 'openai/test-model' },
+        getPublicSiteContent,
+        getResumeContext,
+        prepareCall,
+      })
+      const firstQuestion = 'Where did you study?'
+      const secondQuestion = 'What did you focus on in graduate school?'
+      const first = await agent.generate({ prompt: firstQuestion })
+      const turnTwoHistory: ModelMessage[] = [
         { role: 'user', content: firstQuestion },
         ...first.response.messages,
-        { role: 'user', content: 'What did you focus on in graduate school?' },
-      ],
-    })
+        { role: 'user', content: secondQuestion },
+      ]
+      const second = await agent.generate(
+        inputField === 'messages' ? { messages: turnTwoHistory } : { prompt: turnTwoHistory },
+      )
 
-    expect(second.text).toContain('graduate work')
-    expect(getPublicSiteContent).toHaveBeenCalledTimes(2)
-    expect(getResumeContext).toHaveBeenCalledTimes(2)
-    expect(availableTools(3)).toContain('get_public_site_content')
-    expect(availableTools(3)).not.toContain('get_resume')
-    expect(availableTools(4)).toContain('get_resume')
-    expect(toolResults(3)).toEqual([])
-    expect(toolResults(5).map((part) => part.toolCallId)).toEqual(['public-2', 'resume-2'])
-    expect(JSON.stringify(mockModel.doGenerateCalls[3]?.prompt)).toContain(first.text)
-    expect(JSON.stringify(first.response.messages)).not.toContain(STEP_REMINDER_PREFIX)
-    expect(stepReminderLines(3)).toEqual([])
-    expect(stepReminderLines(4)).toEqual([
-      `${STEP_REMINDER_PREFIX}get_public_site_content. Do not call them again.`,
-    ])
-    expect(stepReminderLines(5)).toEqual([
-      `${STEP_REMINDER_PREFIX}get_public_site_content, get_resume. Do not call them again.`,
-    ])
-  })
+      const secondCallOptions = prepareCall.mock.calls[1]?.[0]
+      const prunedInput =
+        inputField === 'messages' ? secondCallOptions?.messages : secondCallOptions?.prompt
+      expect(prepareCall).toHaveBeenCalledTimes(2)
+      expect(prunedInput).toEqual([
+        { role: 'user', content: firstQuestion },
+        expect.objectContaining({
+          role: 'assistant',
+          content: [{ type: 'text', text: first.text }],
+        }),
+        { role: 'user', content: secondQuestion },
+      ])
 
-  it('lets custom prepareStep narrow tools without re-enabling tools already used', async () => {
-    setModelResponses([
-      createToolCall('personal-1', 'search_personal_context', { query: 'Quartz Ledger' }),
-      createAnswer('I built a local notebook.'),
-    ])
-    const { createAmaAgent } = await import('@/lib/ama-agent')
-    const prepareStep = vi.fn<NonNullable<CreateAmaAgentOptions['prepareStep']>>(
-      ({ stepNumber }) => ({
-        activeTools:
-          stepNumber === 0
-            ? ['search_personal_context']
-            : ['search_personal_context', 'get_public_site_content'],
-      }),
-    )
-    const agent = createAmaAgent({
-      modelConfig: { model: 'openai/test-model' },
-      prepareStep,
-      searchPersonalContext: async (query) => ({
-        available: true,
-        source: 'blob',
-        query,
-        matches: [],
-        content: 'I built a local notebook.',
-      }),
-    })
-
-    await agent.generate({ prompt: 'How did you build Quartz Ledger?' })
-
-    expect(prepareStep).toHaveBeenCalledTimes(2)
-    expect(availableTools(0)).toEqual(['search_personal_context'])
-    expect(availableTools(1)).toEqual([])
-    expect(systemInstructions(1)).toContain(
-      'No more tools are available. Answer using the existing results',
-    )
-  })
+      expect(second.text).toContain('graduate work')
+      expect(getPublicSiteContent).toHaveBeenCalledTimes(2)
+      expect(getResumeContext).toHaveBeenCalledTimes(2)
+      expect(availableTools(3)).toContain('get_public_site_content')
+      expect(availableTools(3)).not.toContain('get_resume')
+      expect(availableTools(4)).toContain('get_resume')
+      expect(toolResults(3)).toEqual([])
+      const turnTwoStepZeroPartTypes =
+        mockModel.doGenerateCalls[3]?.prompt.flatMap((message) =>
+          Array.isArray(message.content) ? message.content.map((part) => part.type) : [],
+        ) ?? []
+      expect(turnTwoStepZeroPartTypes).not.toContain('tool-call')
+      expect(turnTwoStepZeroPartTypes).not.toContain('tool-result')
+      expect(toolResults(5).map((part) => part.toolCallId)).toEqual(['public-2', 'resume-2'])
+      const serializedTurnTwoPrompt = JSON.stringify(mockModel.doGenerateCalls[3]?.prompt)
+      expect(serializedTurnTwoPrompt).toContain(firstQuestion)
+      expect(serializedTurnTwoPrompt).toContain(first.text)
+      expect(serializedTurnTwoPrompt).toContain(secondQuestion)
+      expect(serializedTurnTwoPrompt).not.toContain('public-1')
+      expect(serializedTurnTwoPrompt).not.toContain('resume-1')
+      expect(JSON.stringify(first.response.messages)).not.toContain(STEP_REMINDER_PREFIX)
+      expect(stepReminderLines(3)).toEqual([])
+      expect(stepReminderLines(4)).toEqual([
+        `${STEP_REMINDER_PREFIX}get_public_site_content. Do not call them again.`,
+      ])
+      expect(stepReminderLines(5)).toEqual([
+        `${STEP_REMINDER_PREFIX}get_public_site_content, get_resume. Do not call them again.`,
+      ])
+    },
+  )
 
   it('preserves separate work and personal results through legitimate sequential retrieval', async () => {
     setModelResponses([
@@ -897,6 +856,9 @@ describe('AMA agent retrieval loop', () => {
     expect(stepReminderLines(2)).toEqual([
       `${STEP_REMINDER_PREFIX}search_work_context, search_personal_context. Do not call them again.`,
     ])
+    expect(systemInstructions(2)).toContain(
+      'No more tools are available. Answer using the existing results',
+    )
     expect(mockModel.doGenerateCalls[2]?.toolChoice).toEqual({ type: 'none' })
     expect(toolResults(2)).toEqual(
       expect.arrayContaining([

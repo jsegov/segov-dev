@@ -40,9 +40,9 @@ import {
 export const OUT_OF_SCOPE_MESSAGE =
   'Error: Query outside permitted scope. This terminal only responds to questions about me, Jonathan Segovia.'
 
-export const PUBLIC_SITE_CONTENT_UNAVAILABLE_MESSAGE = `Public site content is unavailable right now. Please try again shortly, or check ${PUBLIC_GITHUB_PROFILE_URL} or /blog.`
+const PUBLIC_SITE_CONTENT_UNAVAILABLE_MESSAGE = `Public site content is unavailable right now. Please try again shortly, or check ${PUBLIC_GITHUB_PROFILE_URL} or /blog.`
 
-export const AMA_INSTRUCTIONS = `
+const AMA_INSTRUCTIONS = `
 You are Jonathan Segovia's terminal-based AI assistant. Answer as Jonathan in the first person.
 
 Rules:
@@ -139,7 +139,7 @@ export function validateAmaMaxOutputTokens(value: unknown, setting: string): num
 // Generation settings used in production. Keep enough output headroom for a
 // concise terminal answer without allowing an unbounded provider default to
 // consume the model's combined input/output context window.
-export const DEFAULT_AMA_CALL_SETTINGS: AmaAgentCallSettings = {
+const DEFAULT_AMA_CALL_SETTINGS: AmaAgentCallSettings = {
   maxOutputTokens: validateAmaMaxOutputTokens(
     amaDefaults.maxOutputTokens,
     'ama-defaults.json maxOutputTokens',
@@ -161,7 +161,7 @@ export function parseAmaMaxOutputTokens(value: string | undefined): number {
 // The fine-tuned checkpoint was evaluated greedily. Set these explicitly for
 // the OpenAI-compatible inference path so a restored vLLM worker cannot inherit
 // stochastic server defaults. Gateway models keep their provider defaults.
-export const DEFAULT_AMA_INFERENCE_CALL_SETTINGS: AmaAgentCallSettings = {
+const DEFAULT_AMA_INFERENCE_CALL_SETTINGS: AmaAgentCallSettings = {
   // The readiness loop owns scale-to-zero startup retries. Disable AI SDK's
   // default two retries so one cold worker does not become three concurrent
   // completion requests after the bounded readiness budget is exhausted.
@@ -258,7 +258,6 @@ export interface CreateAmaAgentOptions {
   modelConfig?: AmaModelConfig
   callSettings?: AmaAgentCallSettings
   prepareCall?: AmaAgentSettings['prepareCall']
-  prepareStep?: AmaAgentSettings['prepareStep']
   onFinish?: AmaAgentSettings['onFinish']
 }
 
@@ -466,15 +465,11 @@ export function createAmaAgent(options: CreateAmaAgentOptions = {}) {
         prepareStep(stepOptions, preparedCallOptions.instructions),
     }
   }
-  const prepareStep = async (
+  const prepareStep = (
     stepOptions: Parameters<NonNullable<AmaAgentSettings['prepareStep']>>[0],
     instructions: AmaAgentSettings['instructions'] = AMA_INSTRUCTIONS,
   ) => {
     const messages = pruneAmaMessages(stepOptions.messages)
-    const preparedStep = await options.prepareStep?.({
-      ...stepOptions,
-      messages,
-    })
     const forceFinalAnswer = shouldForceAmaFinalAnswer(
       stepOptions.steps ?? [],
       stepOptions.stepNumber ?? 0,
@@ -491,13 +486,10 @@ export function createAmaAgent(options: CreateAmaAgentOptions = {}) {
     const eligibleTools = AMA_CONTEXT_TOOL_NAMES.filter(
       (name) =>
         !forceFinalAnswer &&
-        preparedStep?.toolChoice !== 'none' &&
         !executedTools.has(name) &&
-        (name !== 'get_resume' || executedTools.has('get_public_site_content')) &&
-        (preparedStep?.activeTools === undefined || preparedStep.activeTools.includes(name)),
+        (name !== 'get_resume' || executedTools.has('get_public_site_content')),
     )
-    const effectiveMessages = pruneAmaMessages(preparedStep?.messages ?? messages)
-    const decision = getAmaSourceDecision(effectiveMessages, stepOptions.steps ?? [], eligibleTools)
+    const decision = getAmaSourceDecision(messages, stepOptions.steps ?? [], eligibleTools)
     const activeTools = forceFinalAnswer ? [] : decision.activeTools
     const stepModel =
       activeTools.length === 0
@@ -523,8 +515,7 @@ export function createAmaAgent(options: CreateAmaAgentOptions = {}) {
         : undefined
 
     return {
-      ...preparedStep,
-      ...(stepModel && preparedStep?.model === undefined ? { model: stepModel } : {}),
+      ...(stepModel ? { model: stepModel } : {}),
       activeTools,
       ...(activeTools.length === 0
         ? { toolChoice: 'none' as const }
@@ -534,12 +525,12 @@ export function createAmaAgent(options: CreateAmaAgentOptions = {}) {
       ...(reminder || decision.reminder
         ? {
             system: appendAmaStepReminder(
-              preparedStep?.system ?? instructions,
+              instructions,
               [reminder, decision.reminder].filter(Boolean).join('\n'),
             ),
           }
         : {}),
-      messages: effectiveMessages,
+      messages,
     }
   }
 

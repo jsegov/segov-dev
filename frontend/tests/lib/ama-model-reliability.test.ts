@@ -1,12 +1,12 @@
-import { wrapLanguageModel } from 'ai'
+import type { wrapLanguageModel } from 'ai'
 import { MockLanguageModelV3, convertReadableStreamToArray, simulateReadableStream } from 'ai/test'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  createAmaEmptyCompletionRetryMiddleware,
-  isRetryableEmptyStructuredOutputError,
   markRetryableEmptyStructuredOutputError,
+  withAmaInferenceReliability,
 } from '@/lib/ama-model-reliability'
 
+type Model = Parameters<typeof wrapLanguageModel>[0]['model']
 type StreamResult = Awaited<ReturnType<MockLanguageModelV3['doStream']>>
 type StreamPart = StreamResult['stream'] extends ReadableStream<infer Part> ? Part : never
 type GenerateResult = Awaited<ReturnType<MockLanguageModelV3['doGenerate']>>
@@ -23,6 +23,14 @@ const usage = {
     text: 1,
     reasoning: 0,
   },
+}
+
+function withReliability(model: MockLanguageModelV3): Model {
+  const wrapped = withAmaInferenceReliability(model)
+  if (typeof wrapped === 'string' || wrapped.specificationVersion !== 'v3') {
+    throw new Error('Expected a v3 inference model')
+  }
+  return wrapped
 }
 
 function streamResult(chunks: StreamPart[]): StreamResult {
@@ -76,7 +84,7 @@ function textGenerateResult(text: string): GenerateResult {
   }
 }
 
-describe('AMA empty completion retry middleware', () => {
+describe('AMA inference reliability wrapper', () => {
   afterEach(() => {
     vi.restoreAllMocks()
   })
@@ -92,10 +100,7 @@ describe('AMA empty completion retry middleware', () => {
         return callCount === 1 ? emptyStreamResult() : textStreamResult('Recovered answer')
       },
     })
-    const wrapped = wrapLanguageModel({
-      model,
-      middleware: createAmaEmptyCompletionRetryMiddleware(),
-    })
+    const wrapped = withReliability(model)
 
     const result = await wrapped.doStream({ prompt: [] })
     const parts = await convertReadableStreamToArray(result.stream)
@@ -114,10 +119,7 @@ describe('AMA empty completion retry middleware', () => {
       modelId: 'ama',
       doStream: async () => emptyStreamResult(),
     })
-    const wrapped = wrapLanguageModel({
-      model,
-      middleware: createAmaEmptyCompletionRetryMiddleware(),
-    })
+    const wrapped = withReliability(model)
 
     const result = await wrapped.doStream({ prompt: [] })
     const parts = await convertReadableStreamToArray(result.stream)
@@ -141,15 +143,101 @@ describe('AMA empty completion retry middleware', () => {
         return callCount === 1 ? emptyGenerateResult() : textGenerateResult('Recovered answer')
       },
     })
-    const wrapped = wrapLanguageModel({
-      model,
-      middleware: createAmaEmptyCompletionRetryMiddleware(),
-    })
+    const wrapped = withReliability(model)
 
     const result = await wrapped.doGenerate({ prompt: [] })
 
     expect(callCount).toBe(2)
     expect(result.content).toEqual([{ type: 'text', text: 'Recovered answer' }])
+  })
+
+  it('throws NoOutputGeneratedError after doGenerate empty exhaustion and retries reasoning-only responses', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const exhaustedModel = new MockLanguageModelV3({
+      provider: 'inference',
+      modelId: 'ama',
+      doGenerate: async () => emptyGenerateResult(),
+    })
+    await expect(withReliability(exhaustedModel).doGenerate({ prompt: [] })).rejects.toMatchObject({
+      name: 'AI_NoOutputGeneratedError',
+    })
+    expect(exhaustedModel.doGenerateCalls).toHaveLength(2)
+
+    let reasoningCalls = 0
+    const reasoningOnlyModel = new MockLanguageModelV3({
+      provider: 'inference',
+      modelId: 'ama',
+      doGenerate: async () => {
+        reasoningCalls += 1
+        if (reasoningCalls === 1) {
+          return {
+            content: [{ type: 'reasoning', text: 'Internal chain of thought without answer' }],
+            finishReason: { unified: 'stop', raw: 'stop' },
+            usage,
+            warnings: [],
+          }
+        }
+        return textGenerateResult('Visible answer')
+      },
+    })
+    const recovered = await withReliability(reasoningOnlyModel).doGenerate({ prompt: [] })
+    expect(reasoningCalls).toBe(2)
+    expect(recovered.content).toEqual([{ type: 'text', text: 'Visible answer' }])
+  })
+
+  it('does not retry non-stop empty completions in doGenerate or doStream', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const lengthFinish = { unified: 'length' as const, raw: 'max_tokens' }
+    const model = new MockLanguageModelV3({
+      provider: 'inference',
+      modelId: 'ama',
+      doGenerate: async () => ({
+        ...emptyGenerateResult(),
+        finishReason: lengthFinish,
+      }),
+      doStream: async () =>
+        streamResult([
+          { type: 'stream-start', warnings: [] },
+          { type: 'finish', finishReason: lengthFinish, usage },
+        ]),
+    })
+    const wrapped = withReliability(model)
+
+    await expect(wrapped.doGenerate({ prompt: [] })).rejects.toMatchObject({
+      name: 'AI_NoOutputGeneratedError',
+    })
+    expect(model.doGenerateCalls).toHaveLength(1)
+
+    const streamRes = await wrapped.doStream({ prompt: [] })
+    const parts = await convertReadableStreamToArray(streamRes.stream)
+    expect(model.doStreamCalls).toHaveLength(1)
+    expect(parts).toHaveLength(1)
+    expect(parts[0]).toMatchObject({
+      type: 'error',
+      error: expect.objectContaining({ name: 'AI_NoOutputGeneratedError' }),
+    })
+  })
+
+  it('passes incomplete streams without a finish chunk through without retrying', async () => {
+    const incompleteChunks: StreamPart[] = [
+      { type: 'stream-start', warnings: [] },
+      { type: 'response-metadata', id: 'incomplete-response' },
+    ]
+    const model = new MockLanguageModelV3({
+      provider: 'inference',
+      modelId: 'ama',
+      doStream: async () => streamResult(incompleteChunks),
+    })
+
+    const result = await withReliability(model).doStream({ prompt: [] })
+    const parts = await convertReadableStreamToArray(result.stream)
+
+    expect(model.doStreamCalls).toHaveLength(1)
+    expect(parts).toEqual(incompleteChunks)
+  })
+
+  it('returns gateway string model ids unchanged', () => {
+    expect(withAmaInferenceReliability('openai/gpt-5-mini')).toBe('openai/gpt-5-mini')
   })
 
   it('propagates mid-stream cancellation cleanly without double-closing or retrying', async () => {
@@ -172,10 +260,7 @@ describe('AMA empty completion retry middleware', () => {
         }),
       }),
     })
-    const wrapped = wrapLanguageModel({
-      model,
-      middleware: createAmaEmptyCompletionRetryMiddleware(),
-    })
+    const wrapped = withReliability(model)
 
     const result = await wrapped.doStream({ prompt: [] })
     const reader = result.stream.getReader()
@@ -208,10 +293,7 @@ describe('AMA empty completion retry middleware', () => {
         })
       },
     })
-    const wrapped = wrapLanguageModel({
-      model,
-      middleware: createAmaEmptyCompletionRetryMiddleware(),
-    })
+    const wrapped = withReliability(model)
 
     const result = await wrapped.doStream({ prompt: [] })
     await vi.waitFor(() => {
@@ -257,10 +339,7 @@ describe('AMA empty completion retry middleware', () => {
         })
       },
     })
-    const wrapped = wrapLanguageModel({
-      model,
-      middleware: createAmaEmptyCompletionRetryMiddleware(),
-    })
+    const wrapped = withReliability(model)
 
     const result = await wrapped.doStream({ prompt: [] })
     await vi.waitFor(() => {
@@ -282,9 +361,6 @@ describe('AMA empty completion retry middleware', () => {
       new Error('AMA_ERROR:provider_response'),
     )
     const nonRetryable = new Error('AMA_ERROR:provider_response')
-    expect(isRetryableEmptyStructuredOutputError(retryable)).toBe(true)
-    expect(isRetryableEmptyStructuredOutputError(nonRetryable)).toBe(false)
-    expect(isRetryableEmptyStructuredOutputError('not-an-error')).toBe(false)
 
     let retryableCalls = 0
     const recoveringModel = new MockLanguageModelV3({
@@ -298,10 +374,7 @@ describe('AMA empty completion retry middleware', () => {
         return textGenerateResult('Recovered answer')
       },
     })
-    const wrappedRecovering = wrapLanguageModel({
-      model: recoveringModel,
-      middleware: createAmaEmptyCompletionRetryMiddleware(),
-    })
+    const wrappedRecovering = withReliability(recoveringModel)
 
     const recovered = await wrappedRecovering.doGenerate({ prompt: [] })
     expect(retryableCalls).toBe(2)
@@ -314,10 +387,7 @@ describe('AMA empty completion retry middleware', () => {
         throw retryable
       },
     })
-    const wrappedExhausted = wrapLanguageModel({
-      model: exhaustedModel,
-      middleware: createAmaEmptyCompletionRetryMiddleware(),
-    })
+    const wrappedExhausted = withReliability(exhaustedModel)
     await expect(wrappedExhausted.doGenerate({ prompt: [] })).rejects.toBe(retryable)
     expect(exhaustedModel.doGenerateCalls).toHaveLength(2)
 
@@ -328,12 +398,20 @@ describe('AMA empty completion retry middleware', () => {
         throw nonRetryable
       },
     })
-    const wrappedNonRetryable = wrapLanguageModel({
-      model: nonRetryableModel,
-      middleware: createAmaEmptyCompletionRetryMiddleware(),
-    })
+    const wrappedNonRetryable = withReliability(nonRetryableModel)
     await expect(wrappedNonRetryable.doGenerate({ prompt: [] })).rejects.toBe(nonRetryable)
     expect(nonRetryableModel.doGenerateCalls).toHaveLength(1)
+
+    for (const nonError of ['not-an-error', null]) {
+      const nonErrorModel = new MockLanguageModelV3({
+        provider: 'inference',
+        modelId: 'ama',
+        doGenerate: () => Promise.reject(nonError),
+      })
+      const wrappedNonError = withReliability(nonErrorModel)
+      await expect(wrappedNonError.doGenerate({ prompt: [] })).rejects.toBe(nonError)
+      expect(nonErrorModel.doGenerateCalls).toHaveLength(1)
+    }
   })
 
   it('retries doStream on retryable error parts or thrown stream errors before visible text is flushed', async () => {
@@ -360,10 +438,7 @@ describe('AMA empty completion retry middleware', () => {
         return textStreamResult('Recovered from error part')
       },
     })
-    const errorPartResult = await wrapLanguageModel({
-      model: errorPartModel,
-      middleware: createAmaEmptyCompletionRetryMiddleware(),
-    }).doStream({ prompt: [] })
+    const errorPartResult = await withReliability(errorPartModel).doStream({ prompt: [] })
     const errorPartChunks = await convertReadableStreamToArray(errorPartResult.stream)
     expect(errorPartCalls).toBe(2)
     expect(errorPartChunks).toContainEqual({
@@ -396,10 +471,7 @@ describe('AMA empty completion retry middleware', () => {
         return textStreamResult('Recovered from thrown stream error')
       },
     })
-    const thrownResult = await wrapLanguageModel({
-      model: thrownModel,
-      middleware: createAmaEmptyCompletionRetryMiddleware(),
-    }).doStream({ prompt: [] })
+    const thrownResult = await withReliability(thrownModel).doStream({ prompt: [] })
     const thrownChunks = await convertReadableStreamToArray(thrownResult.stream)
     expect(thrownCalls).toBe(2)
     expect(thrownChunks).toContainEqual({
@@ -422,10 +494,7 @@ describe('AMA empty completion retry middleware', () => {
           { type: 'error', error: retryable },
         ]),
     })
-    const afterVisibleResult = await wrapLanguageModel({
-      model: afterVisibleTextModel,
-      middleware: createAmaEmptyCompletionRetryMiddleware(),
-    }).doStream({ prompt: [] })
+    const afterVisibleResult = await withReliability(afterVisibleTextModel).doStream({ prompt: [] })
     const afterVisibleChunks = await convertReadableStreamToArray(afterVisibleResult.stream)
     expect(afterVisibleTextModel.doStreamCalls).toHaveLength(1)
     expect(afterVisibleChunks).toContainEqual({ type: 'error', error: retryable })
@@ -439,10 +508,9 @@ describe('AMA empty completion retry middleware', () => {
           { type: 'error', error: nonRetryable },
         ]),
     })
-    const nonRetryableResult = await wrapLanguageModel({
-      model: nonRetryableStreamModel,
-      middleware: createAmaEmptyCompletionRetryMiddleware(),
-    }).doStream({ prompt: [] })
+    const nonRetryableResult = await withReliability(nonRetryableStreamModel).doStream({
+      prompt: [],
+    })
     const nonRetryableChunks = await convertReadableStreamToArray(nonRetryableResult.stream)
     expect(nonRetryableStreamModel.doStreamCalls).toHaveLength(1)
     expect(nonRetryableChunks).toContainEqual({ type: 'error', error: nonRetryable })

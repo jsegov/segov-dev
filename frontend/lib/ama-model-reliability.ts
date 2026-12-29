@@ -33,7 +33,7 @@ export function markRetryableEmptyStructuredOutputError<T extends Error>(error: 
   return error
 }
 
-export function isRetryableEmptyStructuredOutputError(error: unknown): boolean {
+function isRetryableEmptyStructuredOutputError(error: unknown): boolean {
   return (
     error instanceof Error &&
     (error as RetryableEmptyStructuredOutputError)[RETRYABLE_EMPTY_STRUCTURED_OUTPUT_SYMBOL] ===
@@ -89,7 +89,7 @@ function logEmptyCompletion(options: {
  * visible text or a tool call. Transport retries do not cover this case because
  * the provider returned HTTP 200 and a valid finish chunk.
  */
-export function createAmaEmptyCompletionRetryMiddleware(
+function createAmaEmptyCompletionRetryMiddleware(
   maxRetries = DEFAULT_EMPTY_COMPLETION_RETRIES,
 ): LanguageModelMiddleware {
   return {
