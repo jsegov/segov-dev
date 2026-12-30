@@ -11,8 +11,7 @@ vi.mock('@/components/navbar', () => ({
 const INTRO_FIXTURE: AmaIntroData = {
   ...FALLBACK_AMA_INTRO,
   source: 'edge_config',
-  headline: 'Senior Software Engineer',
-  careerSummary: 'Currently Senior Software Engineer at Acme Corp (since Jan 2024).',
+  headline: 'Senior Software Engineer @ Acme Corp',
 }
 
 function createMemoryStorage() {

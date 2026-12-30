@@ -100,10 +100,10 @@ export function IntroBriefing({
 }: IntroBriefingProps) {
   const paragraphs = useMemo(
     () =>
-      [intro.about, intro.careerSummary, intro.promptInvitation].filter(
-        (paragraph): paragraph is string => Boolean(paragraph && paragraph.trim()),
+      [intro.about, intro.promptInvitation].filter((paragraph): paragraph is string =>
+        Boolean(paragraph && paragraph.trim()),
       ),
-    [intro.about, intro.careerSummary, intro.promptInvitation],
+    [intro.about, intro.promptInvitation],
   )
 
   const tokenizedParagraphs = useMemo(
