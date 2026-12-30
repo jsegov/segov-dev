@@ -242,6 +242,33 @@ test('shows cold-start wake and multi-step agent activity phases before clearing
   await expect(wakeReadiness).toContainText('ready')
 })
 
+test('wakes on starter hover dwell and polls out of warming to ready before submit', async ({
+  page,
+}) => {
+  await installChatFixture(page, {
+    wakeStatuses: ['warming', 'warmed'],
+  })
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.goto('/')
+
+  const wakeReadiness = page.getByTestId('wake-readiness')
+  const starter = page
+    .locator('[data-testid="starter-prompts"] button[data-starter-command="/career"]')
+    .first()
+
+  await expect(wakeReadiness).toHaveAttribute('data-wake-state', 'idle')
+  await expect.poll(() => getChatFixtureCounts(page)).toEqual({ chatRequests: 0, wakeRequests: 0 })
+
+  await starter.hover()
+  await expect(wakeReadiness).toHaveAttribute('data-wake-state', 'warming')
+  await expect(wakeReadiness).toContainText('warming…')
+  await expect.poll(() => getChatFixtureCounts(page)).toEqual({ chatRequests: 0, wakeRequests: 1 })
+
+  await expect(wakeReadiness).toHaveAttribute('data-wake-state', 'warmed', { timeout: 5_000 })
+  await expect(wakeReadiness).toContainText('ready')
+  await expect.poll(() => getChatFixtureCounts(page)).toEqual({ chatRequests: 0, wakeRequests: 2 })
+})
+
 test('handles slash commands locally and expands /projects while sending bare words to /api/chat', async ({
   page,
 }) => {

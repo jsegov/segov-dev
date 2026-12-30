@@ -91,7 +91,7 @@ describe('wakeAmaInferenceEndpoint', () => {
     globalThis.fetch = fetchSpy as unknown as typeof fetch
 
     const resultPromise = waitForAmaInferenceEndpoint({ timeoutMs: 1_000 })
-    await vi.advanceTimersByTimeAsync(500)
+    await vi.advanceTimersByTimeAsync(250)
 
     await expect(resultPromise).resolves.toBe('warmed')
     expect(fetchSpy).toHaveBeenCalledTimes(2)
@@ -173,7 +173,7 @@ describe('wakeAmaInferenceEndpoint', () => {
     expect(fetchSpy).not.toHaveBeenCalled()
   })
 
-  it.each([0, 400])(
+  it.each([0, 200])(
     'returns timed_out immediately when remaining delay budget (%i ms) cannot cover the next backoff delay',
     async (timeoutMs) => {
       vi.useFakeTimers()
@@ -196,15 +196,15 @@ describe('wakeAmaInferenceEndpoint', () => {
     const fetchSpy = vi.fn().mockResolvedValue({ ok: false, status: 503 })
     globalThis.fetch = fetchSpy as unknown as typeof fetch
 
-    const resultPromise = waitForAmaInferenceEndpoint({ timeoutMs: 1_200 })
+    const resultPromise = waitForAmaInferenceEndpoint({ timeoutMs: 600 })
 
-    await vi.advanceTimersByTimeAsync(500)
+    await vi.advanceTimersByTimeAsync(250)
 
     await expect(resultPromise).resolves.toBe('timed_out')
     expect(fetchSpy).toHaveBeenCalledTimes(2)
   })
 
-  it('caps readiness polling backoff at 1,000ms by default', async () => {
+  it('caps readiness polling backoff at 500ms by default', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))
     process.env.AMA_INFERENCE_BASE_URL = 'https://example.modal.direct/v1'
@@ -218,13 +218,13 @@ describe('wakeAmaInferenceEndpoint', () => {
 
     const resultPromise = waitForAmaInferenceEndpoint({ timeoutMs: 5_000 })
 
-    await vi.advanceTimersByTimeAsync(500)
+    await vi.advanceTimersByTimeAsync(250)
     expect(fetchSpy).toHaveBeenCalledTimes(2)
 
-    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.advanceTimersByTimeAsync(500)
     expect(fetchSpy).toHaveBeenCalledTimes(3)
 
-    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.advanceTimersByTimeAsync(500)
     expect(fetchSpy).toHaveBeenCalledTimes(4)
 
     await expect(resultPromise).resolves.toBe('warmed')

@@ -1207,7 +1207,10 @@ describe('AmaWorkspace', () => {
 
       triggerFirstIntent()
       expect(fetchMock).toHaveBeenCalledTimes(1)
-      expect(fetchMock).toHaveBeenCalledWith('/api/chat/wake', { method: 'POST' })
+      expect(fetchMock).toHaveBeenCalledWith('/api/chat/wake', {
+        method: 'POST',
+        signal: expect.any(AbortSignal),
+      })
 
       await waitFor(() => {
         expect(screen.getByTestId('wake-readiness')).toHaveTextContent('ready')
@@ -1271,6 +1274,289 @@ describe('AmaWorkspace', () => {
       expect(screen.getByTestId('wake-readiness')).toHaveTextContent('standby')
     })
     expect(toastMock).not.toHaveBeenCalled()
+  })
+
+  it('wakes after a 200ms desktop hover dwell on starter cards or composer, ignores brief sweeps and touch, and fires immediately on pointerDown', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi.mocked(globalThis.fetch)
+    mockChatReturn({ messages: [] })
+
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+
+    const starter = screen.getByRole('button', { name: /Career & experience/i })
+    const form = screen.getByRole('textbox', { name: 'Ask a question' }).closest('form')!
+
+    // Touch pointerEnter does not schedule a desktop hover dwell.
+    fireEvent.pointerEnter(starter, { pointerType: 'touch' })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250)
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    // Brief mouse sweep (<200ms) cancelled on pointerLeave sends zero wake calls.
+    fireEvent.pointerEnter(starter, { pointerType: 'mouse' })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(199)
+    })
+    fireEvent.pointerLeave(starter, { pointerType: 'mouse' })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250)
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    // Dwelling >=200ms on the composer wakes once and flips to ready.
+    fireEvent.pointerEnter(form, { pointerType: 'mouse' })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(199)
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warmed')
+    expect(screen.getByTestId('wake-readiness')).toHaveTextContent('ready')
+
+    // Separate mount: pointerDown fires immediately without waiting 200ms.
+    cleanup()
+    fetchMock.mockClear()
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+    const freshStarter = screen.getByRole('button', { name: /Career & experience/i })
+    fireEvent.pointerEnter(freshStarter, { pointerType: 'mouse' })
+    fireEvent.pointerDown(freshStarter, { pointerType: 'mouse' })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('polls warming every 2s until ready without submitting, stops at 60s cap, and cancels on chat submit or unmount', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))
+    mockChatReturn({ messages: [] })
+
+    // 1. warming -> warming -> warmed across 2s intervals
+    const recoveryFetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ status: 'warming' }, { status: 200 }))
+      .mockResolvedValueOnce(Response.json({ status: 'warming' }, { status: 200 }))
+      .mockResolvedValueOnce(Response.json({ status: 'warmed' }, { status: 200 }))
+    globalThis.fetch = recoveryFetch as unknown as typeof fetch
+
+    const { unmount: unmountRecovery } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+    fireEvent.focus(screen.getByRole('textbox', { name: 'Ask a question' }))
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(recoveryFetch).toHaveBeenCalledTimes(1)
+    expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warming')
+    expect(screen.getByTestId('wake-readiness')).toHaveTextContent('warming…')
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_999)
+    })
+    expect(recoveryFetch).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1)
+    })
+    expect(recoveryFetch).toHaveBeenCalledTimes(2)
+    expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warming')
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000)
+    })
+    expect(recoveryFetch).toHaveBeenCalledTimes(3)
+    expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warmed')
+    expect(screen.getByTestId('wake-readiness')).toHaveTextContent('ready')
+
+    // No further background polls after reaching warmed.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6_000)
+    })
+    expect(recoveryFetch).toHaveBeenCalledTimes(3)
+    unmountRecovery()
+
+    // 2. Submitting a chat pauses scheduled background wake polling.
+    const submitPauseFetch = vi
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(Response.json({ status: 'warming' }, { status: 200 })),
+      )
+    globalThis.fetch = submitPauseFetch as unknown as typeof fetch
+    sendMessageMock.mockImplementationOnce(() => new Promise<void>(() => undefined))
+
+    const { unmount: unmountSubmit } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    fireEvent.focus(input)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(submitPauseFetch).toHaveBeenCalledTimes(1)
+    expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warming')
+
+    fireEvent.change(input, { target: { value: 'Hello' } })
+    fireEvent.submit(input.closest('form')!)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000)
+    })
+    expect(submitPauseFetch).toHaveBeenCalledTimes(1)
+    unmountSubmit()
+
+    // 3. Unmounting aborts an in-flight wake probe and stops future polls.
+    let observedSignal: AbortSignal | undefined
+    const abortFetch = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+      observedSignal = init?.signal ?? undefined
+      return new Promise<Response>(() => undefined)
+    })
+    globalThis.fetch = abortFetch as unknown as typeof fetch
+
+    const { unmount: unmountAbort } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+    fireEvent.focus(screen.getByRole('textbox', { name: 'Ask a question' }))
+    expect(observedSignal?.aborted).toBe(false)
+    unmountAbort()
+    expect(observedSignal?.aborted).toBe(true)
+
+    // 4. Persistent warming stops at the 60s cap and returns to standby.
+    const capFetch = vi
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(Response.json({ status: 'warming' }, { status: 200 })),
+      )
+    globalThis.fetch = capFetch as unknown as typeof fetch
+
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+    fireEvent.focus(screen.getByRole('textbox', { name: 'Ask a question' }))
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(capFetch).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(58_000)
+    })
+    expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warming')
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000)
+    })
+    expect(capFetch).toHaveBeenCalledTimes(31)
+    expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'idle')
+    expect(screen.getByTestId('wake-readiness')).toHaveTextContent('standby')
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000)
+    })
+    expect(capFetch).toHaveBeenCalledTimes(31)
+  })
+
+  it('re-arms wake after 9 minutes of idle, keeps skipped permanent, and enforces a 30s failure cooldown', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))
+    mockChatReturn({ messages: [] })
+
+    // 1. Warmed stays fresh before 9 min, resets to standby at 9 min, and re-wakes on next intent.
+    const rearmFetch = vi
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(Response.json({ status: 'warmed' }, { status: 200 })),
+      )
+    globalThis.fetch = rearmFetch as unknown as typeof fetch
+
+    const { unmount: unmountRearm } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+    const input = screen.getByRole('textbox', { name: 'Ask a question' })
+    fireEvent.focus(input)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(rearmFetch).toHaveBeenCalledTimes(1)
+    expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warmed')
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9 * 60 * 1_000 - 1)
+    })
+    expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warmed')
+    fireEvent.focus(input)
+    expect(rearmFetch).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1)
+    })
+    expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'idle')
+    expect(screen.getByTestId('wake-readiness')).toHaveTextContent('standby')
+
+    fireEvent.focus(input)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(rearmFetch).toHaveBeenCalledTimes(2)
+    expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warmed')
+
+    // Even if background timers are throttled across sleep, jumping wall-clock >= 9 min still re-arms.
+    vi.setSystemTime(new Date(Date.now() + 9 * 60 * 1_000))
+    fireEvent.focus(input)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(rearmFetch).toHaveBeenCalledTimes(3)
+    expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warmed')
+    unmountRearm()
+
+    // 2. Skipped (gateway mode) never resets or re-arms even after >9 min idle.
+    const skippedFetch = vi
+      .fn()
+      .mockImplementation(() => Promise.resolve(new Response(null, { status: 204 })))
+    globalThis.fetch = skippedFetch as unknown as typeof fetch
+
+    const { unmount: unmountSkipped } = render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+    const skippedInput = screen.getByRole('textbox', { name: 'Ask a question' })
+    fireEvent.focus(skippedInput)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'skipped')
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15 * 60 * 1_000)
+    })
+    expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'skipped')
+    fireEvent.focus(skippedInput)
+    expect(skippedFetch).toHaveBeenCalledTimes(1)
+    unmountSkipped()
+
+    // 3. Failed wake enforces a 30s cooldown before retrying on subsequent intent.
+    const failThenRecoverFetch = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Offline'))
+      .mockResolvedValueOnce(Response.json({ status: 'warmed' }, { status: 200 }))
+    globalThis.fetch = failThenRecoverFetch as unknown as typeof fetch
+
+    render(<AmaWorkspace intro={INTRO_FIXTURE} />)
+    const retryInput = screen.getByRole('textbox', { name: 'Ask a question' })
+    fireEvent.focus(retryInput)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(failThenRecoverFetch).toHaveBeenCalledTimes(1)
+    expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'failed')
+
+    fireEvent.change(retryInput, { target: { value: 'Hi' } })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(29_999)
+    })
+    fireEvent.change(retryInput, { target: { value: 'Hi!' } })
+    expect(failThenRecoverFetch).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1)
+    })
+    fireEvent.change(retryInput, { target: { value: 'Hi!!' } })
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(failThenRecoverFetch).toHaveBeenCalledTimes(2)
+    expect(screen.getByTestId('wake-readiness')).toHaveAttribute('data-wake-state', 'warmed')
   })
 
   it('reveals intro in real time via requestAnimationFrame, keeps starters clickable, and persists sessionStorage flag', () => {

@@ -13,6 +13,9 @@ export interface IntroBriefingProps {
   skipSignal: number
   hasConversation: boolean
   onSelectPrompt: (prompt: string) => void
+  onWakeIntent?: () => void
+  onWakeHoverStart?: () => void
+  onWakeHoverEnd?: () => void
 }
 
 function hasSeenIntroInTab(): boolean {
@@ -91,6 +94,9 @@ export function IntroBriefing({
   skipSignal,
   hasConversation,
   onSelectPrompt,
+  onWakeIntent,
+  onWakeHoverStart,
+  onWakeHoverEnd,
 }: IntroBriefingProps) {
   const paragraphs = useMemo(
     () =>
@@ -272,6 +278,20 @@ export function IntroBriefing({
                 key={starter.command}
                 type="button"
                 data-starter-command={starter.command}
+                onPointerEnter={(event) => {
+                  if (event.pointerType !== 'touch') {
+                    onWakeHoverStart?.()
+                  }
+                }}
+                onPointerLeave={() => {
+                  onWakeHoverEnd?.()
+                }}
+                onPointerDown={() => {
+                  onWakeIntent?.()
+                }}
+                onFocus={() => {
+                  onWakeIntent?.()
+                }}
                 onClick={() => {
                   finishImmediately()
                   onSelectPrompt(starter.command)

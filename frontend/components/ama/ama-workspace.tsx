@@ -39,6 +39,12 @@ const MAX_CHAT_MESSAGES = 40
 const AMA_STORAGE_KEY = 'segov-dev:ama:v1'
 const COLD_START_PROMOTION_MS = 2_500
 const PIN_TO_BOTTOM_THRESHOLD_PX = 64
+const WAKE_HOVER_DWELL_MS = 200
+const WARMING_INDICATOR_DELAY_MS = 400
+const WAKE_POLL_INTERVAL_MS = 2_000
+const WAKE_POLL_MAX_DURATION_MS = 60_000
+const WAKE_REARM_IDLE_MS = 9 * 60 * 1_000
+const WAKE_FAILURE_COOLDOWN_MS = 30_000
 
 const LEGACY_INITIAL_ASSISTANT_MESSAGES = new Set([
   'segov@terminal:~$ ./ama \nAsk me anything about Jonathan.',
@@ -258,8 +264,20 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const isPinnedToBottomRef = useRef(true)
   const hasReportedStorageError = useRef(false)
-  const hasWokenRef = useRef(false)
-  const wakeTimerRef = useRef<number | null>(null)
+  const wakeStateRef = useRef<AmaWakeUiState>('idle')
+  const isLoadingRef = useRef(false)
+  const chatSubmitInFlightRef = useRef(false)
+  const wakeGenerationRef = useRef(0)
+  const wakeInFlightRef = useRef(false)
+  const wakePollAttemptRef = useRef(0)
+  const wakeAbortRef = useRef<AbortController | null>(null)
+  const wakeHoverTimerRef = useRef<number | null>(null)
+  const wakeIndicatorTimerRef = useRef<number | null>(null)
+  const wakePollTimerRef = useRef<number | null>(null)
+  const wakeStaleTimerRef = useRef<number | null>(null)
+  const wakePollDeadlineRef = useRef(0)
+  const lastServerActivityAtRef = useRef(0)
+  const lastWakeFailureAtRef = useRef(0)
   const isMountedRef = useRef(true)
   const wasLoadingRef = useRef(false)
   const activeRunRef = useRef<ActiveRunTracker | null>(null)
@@ -267,81 +285,192 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
 
   const { toast } = useToast()
 
+  const updateWakeState = useCallback((next: AmaWakeUiState) => {
+    wakeStateRef.current = next
+    setWakeState(next)
+  }, [])
+
+  const isChatActive = useCallback(() => {
+    return isLoadingRef.current || chatSubmitInFlightRef.current
+  }, [])
+
+  const cancelHoverWake = useCallback(() => {
+    if (wakeHoverTimerRef.current !== null) {
+      window.clearTimeout(wakeHoverTimerRef.current)
+      wakeHoverTimerRef.current = null
+    }
+  }, [])
+
+  const clearWakeIndicatorTimer = useCallback(() => {
+    if (wakeIndicatorTimerRef.current !== null) {
+      window.clearTimeout(wakeIndicatorTimerRef.current)
+      wakeIndicatorTimerRef.current = null
+    }
+  }, [])
+
+  const clearWakePollTimer = useCallback(() => {
+    if (wakePollTimerRef.current !== null) {
+      window.clearTimeout(wakePollTimerRef.current)
+      wakePollTimerRef.current = null
+    }
+  }, [])
+
+  const clearWakeStaleTimer = useCallback(() => {
+    if (wakeStaleTimerRef.current !== null) {
+      window.clearTimeout(wakeStaleTimerRef.current)
+      wakeStaleTimerRef.current = null
+    }
+  }, [])
+
+  const abortActiveWakeProbe = useCallback(() => {
+    if (wakeAbortRef.current) {
+      wakeAbortRef.current.abort()
+      wakeAbortRef.current = null
+    }
+    wakeInFlightRef.current = false
+  }, [])
+
+  const markServerWarmed = useCallback(() => {
+    if (!isMountedRef.current || wakeStateRef.current === 'skipped') {
+      return
+    }
+    wakeGenerationRef.current += 1
+    cancelHoverWake()
+    clearWakeIndicatorTimer()
+    clearWakePollTimer()
+    abortActiveWakeProbe()
+    lastServerActivityAtRef.current = Date.now()
+    updateWakeState('warmed')
+    clearWakeStaleTimer()
+    wakeStaleTimerRef.current = window.setTimeout(() => {
+      wakeStaleTimerRef.current = null
+      if (!isMountedRef.current || isChatActive()) {
+        return
+      }
+      if (
+        wakeStateRef.current === 'warmed' &&
+        Date.now() - lastServerActivityAtRef.current >= WAKE_REARM_IDLE_MS
+      ) {
+        updateWakeState('idle')
+      }
+    }, WAKE_REARM_IDLE_MS)
+  }, [
+    abortActiveWakeProbe,
+    cancelHoverWake,
+    clearWakeIndicatorTimer,
+    clearWakePollTimer,
+    clearWakeStaleTimer,
+    isChatActive,
+    updateWakeState,
+  ])
+
+  const pauseBackgroundWakePolling = useCallback(() => {
+    cancelHoverWake()
+    clearWakePollTimer()
+    if (wakeInFlightRef.current && wakePollAttemptRef.current > 0) {
+      wakeGenerationRef.current += 1
+      clearWakeIndicatorTimer()
+      abortActiveWakeProbe()
+    }
+  }, [abortActiveWakeProbe, cancelHoverWake, clearWakeIndicatorTimer, clearWakePollTimer])
+
+  const clearStuckWarmingAfterError = useCallback(() => {
+    if (
+      wakeStateRef.current === 'warming' &&
+      !wakeInFlightRef.current &&
+      wakePollTimerRef.current === null
+    ) {
+      updateWakeState('idle')
+    }
+  }, [updateWakeState])
+
   useEffect(() => {
     isMountedRef.current = true
     return () => {
       isMountedRef.current = false
-      if (wakeTimerRef.current !== null) {
-        window.clearTimeout(wakeTimerRef.current)
-        wakeTimerRef.current = null
+      wakeGenerationRef.current += 1
+      cancelHoverWake()
+      clearWakeIndicatorTimer()
+      clearWakePollTimer()
+      clearWakeStaleTimer()
+      abortActiveWakeProbe()
+    }
+  }, [
+    abortActiveWakeProbe,
+    cancelHoverWake,
+    clearWakeIndicatorTimer,
+    clearWakePollTimer,
+    clearWakeStaleTimer,
+  ])
+
+  const handleSsePhase = useCallback(
+    (event: AmaSsePhaseEvent) => {
+      if (!isMountedRef.current) {
+        return
       }
-    }
-  }, [])
 
-  const handleSsePhase = useCallback((event: AmaSsePhaseEvent) => {
-    if (!isMountedRef.current) {
-      return
-    }
+      if (event.type === 'connected') {
+        markServerWarmed()
+        setActivityState((prev) => {
+          if (prev.phase === 'streaming' || prev.phase === 'done') {
+            return prev
+          }
+          return {
+            ...prev,
+            phase: 'step',
+            startedAt: prev.startedAt ?? Date.now(),
+          }
+        })
+        return
+      }
 
-    if (event.type === 'connected') {
-      setActivityState((prev) => {
-        if (prev.phase === 'streaming' || prev.phase === 'done') {
-          return prev
+      if (event.type === 'step') {
+        if (activeRunRef.current) {
+          activeRunRef.current.stepIndex = event.stepIndex
         }
-        return {
+        setActivityState((prev) => {
+          if (prev.phase === 'streaming' || prev.phase === 'done') {
+            return prev
+          }
+          return {
+            ...prev,
+            phase: 'step',
+            stepIndex: event.stepIndex,
+            startedAt: prev.startedAt ?? Date.now(),
+          }
+        })
+        return
+      }
+
+      if (event.type === 'streaming') {
+        const effectiveSteps = Math.max(event.stepIndex, activeRunRef.current?.stepIndex ?? 0)
+        const durationMs = activeRunRef.current
+          ? Math.max(0, Date.now() - activeRunRef.current.startedAt)
+          : undefined
+        const summary = formatActivitySummary(effectiveSteps, durationMs)
+        if (activeRunRef.current) {
+          activeRunRef.current.stepIndex = effectiveSteps
+          activeRunRef.current.completedSummary = summary
+        }
+        setActiveStreamSummary(summary)
+        setActivityState((prev) => ({
           ...prev,
-          phase: 'step',
-          startedAt: prev.startedAt ?? Date.now(),
-        }
-      })
-      return
-    }
-
-    if (event.type === 'step') {
-      if (activeRunRef.current) {
-        activeRunRef.current.stepIndex = event.stepIndex
+          phase: 'streaming',
+          stepIndex: effectiveSteps,
+        }))
+        return
       }
-      setActivityState((prev) => {
-        if (prev.phase === 'streaming' || prev.phase === 'done') {
-          return prev
-        }
-        return {
-          ...prev,
-          phase: 'step',
-          stepIndex: event.stepIndex,
-          startedAt: prev.startedAt ?? Date.now(),
-        }
-      })
-      return
-    }
 
-    if (event.type === 'streaming') {
-      const effectiveSteps = Math.max(event.stepIndex, activeRunRef.current?.stepIndex ?? 0)
-      const durationMs = activeRunRef.current
-        ? Math.max(0, Date.now() - activeRunRef.current.startedAt)
-        : undefined
-      const summary = formatActivitySummary(effectiveSteps, durationMs)
-      if (activeRunRef.current) {
-        activeRunRef.current.stepIndex = effectiveSteps
-        activeRunRef.current.completedSummary = summary
+      if (event.type === 'terminal') {
+        if (event.outcome === 'upstream_closed') {
+          setActivityState((prev) => (prev.phase === 'idle' ? prev : { ...prev, phase: 'done' }))
+        } else {
+          setActivityState(INITIAL_AGENT_ACTIVITY_STATE)
+        }
       }
-      setActiveStreamSummary(summary)
-      setActivityState((prev) => ({
-        ...prev,
-        phase: 'streaming',
-        stepIndex: effectiveSteps,
-      }))
-      return
-    }
-
-    if (event.type === 'terminal') {
-      if (event.outcome === 'upstream_closed') {
-        setActivityState((prev) => (prev.phase === 'idle' ? prev : { ...prev, phase: 'done' }))
-      } else {
-        setActivityState(INITIAL_AGENT_ACTIVITY_STATE)
-      }
-    }
-  }, [])
+    },
+    [markServerWarmed],
+  )
 
   const phaseHandlerRef = useRef<(event: AmaSsePhaseEvent) => void>(handleSsePhase)
   phaseHandlerRef.current = handleSsePhase
@@ -387,31 +516,169 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
     [],
   )
 
-  const triggerWake = useCallback(() => {
-    if (hasWokenRef.current) {
-      return
-    }
-    hasWokenRef.current = true
-    let settled = false
-    const warmingDelayId = window.setTimeout(() => {
-      if (!settled && isMountedRef.current) {
-        setWakeState((current) => (current === 'idle' ? 'warming' : current))
-      }
-    }, 400)
-    wakeTimerRef.current = warmingDelayId
-
-    void wakeAmaInference().then((nextState) => {
-      settled = true
-      window.clearTimeout(warmingDelayId)
-      if (wakeTimerRef.current === warmingDelayId) {
-        wakeTimerRef.current = null
-      }
-      if (!isMountedRef.current) {
+  const runWakeProbe = useCallback(
+    (generation: number, attempt: number) => {
+      if (!isMountedRef.current || wakeGenerationRef.current !== generation) {
         return
       }
-      setWakeState((current) => (current === 'warmed' ? current : nextState))
-    })
-  }, [])
+
+      const controller = new AbortController()
+      wakeAbortRef.current = controller
+      wakeInFlightRef.current = true
+      wakePollAttemptRef.current = attempt
+
+      void wakeAmaInference({ signal: controller.signal }).then((nextState) => {
+        if (wakeAbortRef.current === controller) {
+          wakeAbortRef.current = null
+          wakeInFlightRef.current = false
+        }
+        if (
+          !isMountedRef.current ||
+          controller.signal.aborted ||
+          wakeGenerationRef.current !== generation
+        ) {
+          return
+        }
+
+        clearWakeIndicatorTimer()
+
+        if (nextState === 'warmed') {
+          markServerWarmed()
+          return
+        }
+
+        if (nextState === 'skipped') {
+          clearWakePollTimer()
+          clearWakeStaleTimer()
+          updateWakeState('skipped')
+          return
+        }
+
+        if (nextState === 'failed') {
+          clearWakePollTimer()
+          lastWakeFailureAtRef.current = Date.now()
+          updateWakeState('failed')
+          return
+        }
+
+        updateWakeState('warming')
+        if (isChatActive()) {
+          return
+        }
+
+        if (Date.now() + WAKE_POLL_INTERVAL_MS <= wakePollDeadlineRef.current) {
+          clearWakePollTimer()
+          wakePollTimerRef.current = window.setTimeout(() => {
+            wakePollTimerRef.current = null
+            if (
+              !isMountedRef.current ||
+              wakeGenerationRef.current !== generation ||
+              isChatActive()
+            ) {
+              return
+            }
+            runWakeProbe(generation, attempt + 1)
+          }, WAKE_POLL_INTERVAL_MS)
+          return
+        }
+
+        clearWakePollTimer()
+        updateWakeState('idle')
+      })
+    },
+    [
+      clearWakeIndicatorTimer,
+      clearWakePollTimer,
+      clearWakeStaleTimer,
+      isChatActive,
+      markServerWarmed,
+      updateWakeState,
+    ],
+  )
+
+  const triggerWake = useCallback(() => {
+    cancelHoverWake()
+
+    if (!isMountedRef.current || isChatActive()) {
+      return
+    }
+
+    if (
+      wakeStateRef.current === 'warmed' &&
+      Date.now() - lastServerActivityAtRef.current >= WAKE_REARM_IDLE_MS
+    ) {
+      clearWakeStaleTimer()
+      updateWakeState('idle')
+    }
+
+    if (
+      wakeInFlightRef.current ||
+      wakePollTimerRef.current !== null ||
+      wakeStateRef.current === 'skipped' ||
+      wakeStateRef.current === 'warmed'
+    ) {
+      return
+    }
+
+    if (
+      wakeStateRef.current === 'failed' &&
+      Date.now() - lastWakeFailureAtRef.current < WAKE_FAILURE_COOLDOWN_MS
+    ) {
+      return
+    }
+
+    const generation = wakeGenerationRef.current + 1
+    wakeGenerationRef.current = generation
+    wakePollDeadlineRef.current = Date.now() + WAKE_POLL_MAX_DURATION_MS
+
+    clearWakeIndicatorTimer()
+    const indicatorTimerId = window.setTimeout(() => {
+      if (wakeIndicatorTimerRef.current === indicatorTimerId) {
+        wakeIndicatorTimerRef.current = null
+      }
+      if (
+        !isMountedRef.current ||
+        wakeGenerationRef.current !== generation ||
+        !wakeInFlightRef.current
+      ) {
+        return
+      }
+      if (wakeStateRef.current === 'idle') {
+        updateWakeState('warming')
+      }
+    }, WARMING_INDICATOR_DELAY_MS)
+    wakeIndicatorTimerRef.current = indicatorTimerId
+
+    runWakeProbe(generation, 0)
+  }, [
+    cancelHoverWake,
+    clearWakeIndicatorTimer,
+    clearWakeStaleTimer,
+    isChatActive,
+    runWakeProbe,
+    updateWakeState,
+  ])
+
+  const scheduleHoverWake = useCallback(() => {
+    if (
+      !isMountedRef.current ||
+      isChatActive() ||
+      wakeInFlightRef.current ||
+      wakePollTimerRef.current !== null ||
+      wakeStateRef.current === 'skipped' ||
+      wakeHoverTimerRef.current !== null
+    ) {
+      return
+    }
+
+    const timerId = window.setTimeout(() => {
+      if (wakeHoverTimerRef.current === timerId) {
+        wakeHoverTimerRef.current = null
+      }
+      triggerWake()
+    }, WAKE_HOVER_DWELL_MS)
+    wakeHoverTimerRef.current = timerId
+  }, [isChatActive, triggerWake])
 
   const reportStorageError = useCallback(() => {
     if (hasReportedStorageError.current) {
@@ -457,14 +724,15 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
         setActivityState(INITIAL_AGENT_ACTIVITY_STATE)
 
         if (isAbort || isDisconnect || isError) {
+          clearStuckWarmingAfterError()
           return
         }
 
         if (finishReason && finishReason !== 'error' && messageSummary.trimmedTextLength > 0) {
-          setWakeState((current) =>
-            current === 'warming' || current === 'idle' ? 'warmed' : current,
-          )
+          markServerWarmed()
           setCompletedAnnouncement(getMessageText(message.parts).trim())
+        } else {
+          clearStuckWarmingAfterError()
         }
 
         if (finishReason === 'length') {
@@ -495,6 +763,7 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
         activeRunRef.current = null
         setActiveStreamSummary(null)
         setActivityState(INITIAL_AGENT_ACTIVITY_STATE)
+        clearStuckWarmingAfterError()
         console.error(
           JSON.stringify({
             event: 'ama_client_ui_stream_error',
@@ -507,6 +776,7 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
   messagesRef.current = messages
 
   const isLoading = status === 'submitted' || status === 'streaming'
+  isLoadingRef.current = isLoading
   const canRetry = !isLoading && hasUserMessage(messages)
   const canClear = !isLoading && (messages.length > 0 || localEntries.length > 0)
   const hasConversation = messages.length > 0 || localEntries.length > 0
@@ -658,11 +928,12 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
   }, [])
 
   function startActivityRun() {
+    pauseBackgroundWakePolling()
     const startedAt = Date.now()
     activeRunRef.current = { startedAt, stepIndex: 0, completedSummary: null }
     setActiveStreamSummary(null)
     setActivityState({
-      phase: wakeState === 'warming' ? 'waking' : 'connecting',
+      phase: wakeStateRef.current === 'warming' ? 'waking' : 'connecting',
       stepIndex: 0,
       startedAt,
       elapsedSec: 0,
@@ -673,6 +944,7 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
     activeRunRef.current = null
     setActiveStreamSummary(null)
     setActivityState(INITIAL_AGENT_ACTIVITY_STATE)
+    clearStuckWarmingAfterError()
     const details = getAmaStreamErrorDetails(sendError, 'client_stream')
     if (details.errorKind === 'aborted') {
       return
@@ -718,6 +990,7 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
     activeRunRef.current = null
     setActivityState(INITIAL_AGENT_ACTIVITY_STATE)
     setActiveStreamSummary(null)
+    clearStuckWarmingAfterError()
     stop()
   }
 
@@ -730,10 +1003,13 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
     startActivityRun()
     isPinnedToBottomRef.current = true
     setShowJumpToBottom(false)
+    chatSubmitInFlightRef.current = true
     try {
       await regenerate()
     } catch (retryError) {
       handleSendFailure(retryError)
+    } finally {
+      chatSubmitInFlightRef.current = false
     }
   }
 
@@ -828,6 +1104,7 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
     startActivityRun()
     isPinnedToBottomRef.current = true
     setShowJumpToBottom(false)
+    chatSubmitInFlightRef.current = true
 
     try {
       setCompletedAnnouncement('')
@@ -838,6 +1115,8 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
       }
       handleSendFailure(sendError)
       return false
+    } finally {
+      chatSubmitInFlightRef.current = false
     }
 
     return true
@@ -908,6 +1187,9 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
               intro={intro}
               skipSignal={skipIntroSignal}
               hasConversation={hasConversation}
+              onWakeIntent={triggerWake}
+              onWakeHoverStart={scheduleHoverWake}
+              onWakeHoverEnd={cancelHoverWake}
               onSelectPrompt={(prompt) => {
                 triggerWake()
                 void submitText(prompt)
@@ -1009,6 +1291,14 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
                   <button
                     key={suggestion}
                     type="button"
+                    onPointerEnter={(event) => {
+                      if (event.pointerType !== 'touch') {
+                        scheduleHoverWake()
+                      }
+                    }}
+                    onPointerLeave={cancelHoverWake}
+                    onPointerDown={triggerWake}
+                    onFocus={triggerWake}
                     onClick={() => {
                       triggerWake()
                       void submitText(suggestion)
@@ -1054,6 +1344,8 @@ export function AmaWorkspace({ intro }: AmaWorkspaceProps) {
               onSubmit={handleComposerSubmit}
               onStop={handleStop}
               onWakeIntent={triggerWake}
+              onWakeHoverStart={scheduleHoverWake}
+              onWakeHoverEnd={cancelHoverWake}
               onSelectSlashCommand={handleSelectSlashCommand}
               isLoading={isLoading}
               wakeState={wakeState}

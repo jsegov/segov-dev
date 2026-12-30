@@ -6,8 +6,8 @@ export type AmaInferenceReadinessResult = AmaWakeResult | 'timed_out'
 const DEFAULT_WAKE_TIMEOUT_MS = 45_000
 const DEFAULT_READINESS_TIMEOUT_MS = 135_000
 const DEFAULT_READINESS_REQUEST_TIMEOUT_MS = 10_000
-const DEFAULT_READINESS_INITIAL_DELAY_MS = 500
-const DEFAULT_READINESS_MAX_DELAY_MS = 1_000
+const DEFAULT_READINESS_INITIAL_DELAY_MS = 250
+const DEFAULT_READINESS_MAX_DELAY_MS = 500
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted()
