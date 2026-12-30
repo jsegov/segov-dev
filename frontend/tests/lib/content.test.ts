@@ -191,7 +191,7 @@ describe('AMA intro contract and loader', () => {
     expect(sanitizeAboutDescription('   ')).toBe(FALLBACK_AMA_INTRO.about)
   })
 
-  it('builds deterministic UTC intro data for current, ended, empty, and malformed career entries', () => {
+  it('builds structured intro headlines for current, ended, blank-company, blank-title, and empty career entries without a duplicate summary paragraph', () => {
     const currentIntro = buildAmaIntroData({
       about: {
         description: 'I build full-stack products. Visit the AMA page to learn more.',
@@ -206,51 +206,27 @@ describe('AMA intro contract and loader', () => {
           skills: ['TypeScript'],
         },
         {
-          title: 'Software Engineer',
-          companyName: 'Acme Labs',
-          startDate: '2021-06',
-          endDate: '2023-01',
-          description: 'Core engineering.',
-          skills: ['Go'],
-        },
-        {
           title: 'Engineer',
           companyName: 'Beacon Cloud',
           startDate: '2019-03',
-          endDate: '2021-05',
+          endDate: '2023-01',
           description: 'Systems work.',
           skills: ['Python'],
-        },
-        {
-          title: 'Intern',
-          companyName: 'Cedar Systems',
-          startDate: '2018-05',
-          endDate: '2018-08',
-          description: 'Internship.',
-          skills: ['C++'],
-        },
-        {
-          title: 'Assistant',
-          companyName: 'Delta Labs',
-          startDate: '2017-05',
-          endDate: '2017-08',
-          description: 'Early work.',
-          skills: ['Java'],
         },
       ],
       projects: [],
     })
 
-    expect(currentIntro).toMatchObject({
+    expect(currentIntro).toEqual({
+      ...FALLBACK_AMA_INTRO,
       source: 'edge_config',
       name: 'Jonathan Segovia',
-      headline: 'Senior Software Engineer',
+      headline: 'Senior Software Engineer @ Acme Labs',
       about: 'I build full-stack products.',
-      careerSummary:
-        'Currently Senior Software Engineer at Acme Labs (since Feb 2023), previously at Beacon Cloud, Cedar Systems.',
       githubProfileUrl: 'https://github.com/jsegov',
       starters: DEFAULT_AMA_STARTERS,
     })
+    expect('careerSummary' in currentIntro).toBe(false)
 
     const endedIntro = buildAmaIntroData({
       about: { description: 'Software engineer.' },
@@ -266,27 +242,31 @@ describe('AMA intro contract and loader', () => {
       ],
       projects: [],
     })
+    expect(endedIntro.headline).toBe('Staff Engineer · formerly Harbor Systems')
 
-    expect(endedIntro.careerSummary).toBe(
-      'Most recently Staff Engineer at Harbor Systems (Jan 2022 – Nov 2025).',
-    )
-
-    const emptyCareerIntro = buildAmaIntroData({
-      about: { description: 'Software engineer.' },
-      career: [],
-      projects: [],
-    })
-
-    expect(emptyCareerIntro.headline).toBe('Software Engineer')
-    expect(emptyCareerIntro.careerSummary).toBeNull()
-
-    const malformedDateIntro = buildAmaIntroData({
+    const titleOnlyIntro = buildAmaIntroData({
       about: { description: 'Software engineer.' },
       career: [
         {
-          title: 'Engineer',
+          title: 'Principal Engineer',
+          companyName: '   ',
+          startDate: '2024-01-01',
+          endDate: null,
+          description: 'Independent consulting.',
+          skills: [],
+        },
+      ],
+      projects: [],
+    })
+    expect(titleOnlyIntro.headline).toBe('Principal Engineer')
+
+    const blankTitleIntro = buildAmaIntroData({
+      about: { description: 'Software engineer.' },
+      career: [
+        {
+          title: '   ',
           companyName: 'Northstar',
-          startDate: 'not-a-date',
+          startDate: '2024-01-01',
           endDate: null,
           description: 'Work.',
           skills: [],
@@ -294,8 +274,14 @@ describe('AMA intro contract and loader', () => {
       ],
       projects: [],
     })
+    expect(blankTitleIntro.headline).toBe('Software Engineer')
 
-    expect(malformedDateIntro.careerSummary).toBe('Currently Engineer at Northstar.')
+    const emptyCareerIntro = buildAmaIntroData({
+      about: { description: 'Software engineer.' },
+      career: [],
+      projects: [],
+    })
+    expect(emptyCareerIntro.headline).toBe('Software Engineer')
   })
 
   it('loads intro data from Edge Config and falls back cleanly when EDGE_CONFIG is missing or throws', async () => {
@@ -304,9 +290,8 @@ describe('AMA intro contract and loader', () => {
       const liveIntro = await getAmaIntroData()
       expect(liveIntro).toMatchObject({
         source: 'edge_config',
-        headline: 'Software Engineer',
+        headline: 'Software Engineer @ Example Co',
         about: 'About copy from Edge Config',
-        careerSummary: 'Currently Software Engineer at Example Co (since Jan 2024).',
       })
 
       delete process.env.EDGE_CONFIG

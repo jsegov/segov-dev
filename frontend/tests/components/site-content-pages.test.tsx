@@ -87,10 +87,10 @@ describe('home page backed by Edge Config intro data', () => {
     expect(passedProps.intro).toMatchObject({
       source: 'edge_config',
       name: 'Jonathan Segovia',
-      headline: 'Senior Software Engineer',
+      headline: 'Senior Software Engineer @ Example Co',
       about: 'I build distributed systems and AI tools.',
-      careerSummary: 'Currently Senior Software Engineer at Example Co (since Jan 2024).',
     })
+    expect('careerSummary' in passedProps.intro).toBe(false)
     expect(passedProps.intro.about).not.toMatch(/visit the ama page/i)
   })
 

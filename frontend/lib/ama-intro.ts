@@ -16,7 +16,6 @@ export interface AmaIntroData {
   name: string
   headline: string
   about: string
-  careerSummary: string | null
   promptInvitation: string
   githubProfileUrl: string
   starters: AmaIntroStarter[]
@@ -48,70 +47,29 @@ export const FALLBACK_AMA_INTRO: AmaIntroData = {
   name: 'Jonathan Segovia',
   headline: 'Software Engineer',
   about: FALLBACK_ABOUT_DESCRIPTION,
-  careerSummary: null,
   promptInvitation:
     'Run /career to see my career experience, /projects to browse my projects with GitHub links, or ask me anything below.',
   githubProfileUrl: PUBLIC_GITHUB_PROFILE_URL,
   starters: DEFAULT_AMA_STARTERS,
 }
 
-const careerDateFormatter = new Intl.DateTimeFormat('en-US', {
-  month: 'short',
-  year: 'numeric',
-  timeZone: 'UTC',
-})
-
-function formatCareerDate(rawDate: string | null | undefined): string | null {
-  const trimmed = rawDate?.trim()
-  if (!trimmed) {
-    return null
-  }
-  const parsed = new Date(trimmed)
-  if (Number.isNaN(parsed.getTime())) {
-    return null
-  }
-  return careerDateFormatter.format(parsed)
-}
-
-function buildCareerSummary(career: CareerEntry[]): string | null {
+function buildIntroHeadline(career: CareerEntry[]): string {
   const current = career[0]
   if (!current) {
-    return null
+    return FALLBACK_AMA_INTRO.headline
   }
 
-  const currentTitle = current.title.trim()
-  const currentCompany = current.companyName.trim()
-  if (!currentTitle || !currentCompany) {
-    return null
+  const title = current.title.trim()
+  if (!title) {
+    return FALLBACK_AMA_INTRO.headline
   }
 
-  const startLabel = formatCareerDate(current.startDate)
-  const endLabel = formatCareerDate(current.endDate)
-
-  if (current.endDate === null) {
-    const seenCompanies = new Set<string>([currentCompany.toLowerCase()])
-    const priorCompanies: string[] = []
-    for (const entry of career.slice(1)) {
-      const company = entry.companyName.trim()
-      const key = company.toLowerCase()
-      if (!company || seenCompanies.has(key)) {
-        continue
-      }
-      seenCompanies.add(key)
-      priorCompanies.push(company)
-      if (priorCompanies.length >= 2) {
-        break
-      }
-    }
-
-    const sinceSuffix = startLabel ? ` (since ${startLabel})` : ''
-    const priorSuffix =
-      priorCompanies.length > 0 ? `, previously at ${priorCompanies.join(', ')}` : ''
-    return `Currently ${currentTitle} at ${currentCompany}${sinceSuffix}${priorSuffix}.`
+  const company = current.companyName.trim()
+  if (!company) {
+    return title
   }
 
-  const rangeSuffix = startLabel && endLabel ? ` (${startLabel} – ${endLabel})` : ''
-  return `Most recently ${currentTitle} at ${currentCompany}${rangeSuffix}.`
+  return current.endDate === null ? `${title} @ ${company}` : `${title} · formerly ${company}`
 }
 
 export function sanitizeAboutDescription(raw: string): string {
@@ -146,13 +104,10 @@ export function sanitizeAboutDescription(raw: string): string {
 }
 
 export function buildAmaIntroData(siteContent: SiteContent): AmaIntroData {
-  const headline = siteContent.career[0]?.title?.trim() || FALLBACK_AMA_INTRO.headline
-
   return {
     ...FALLBACK_AMA_INTRO,
     source: 'edge_config',
-    headline,
+    headline: buildIntroHeadline(siteContent.career),
     about: sanitizeAboutDescription(siteContent.about.description),
-    careerSummary: buildCareerSummary(siteContent.career),
   }
 }
