@@ -20,6 +20,8 @@ export interface AmaComposerProps {
   onSubmit: () => void
   onStop: () => void
   onWakeIntent: () => void
+  onWakeHoverStart?: () => void
+  onWakeHoverEnd?: () => void
   onSelectSlashCommand: (command: SlashCommandName) => void
   isLoading: boolean
   wakeState: AmaWakeUiState
@@ -60,6 +62,8 @@ export function AmaComposer({
   onSubmit,
   onStop,
   onWakeIntent,
+  onWakeHoverStart,
+  onWakeHoverEnd,
   onSelectSlashCommand,
   isLoading,
   wakeState,
@@ -236,6 +240,14 @@ export function AmaComposer({
 
       <form
         onSubmit={handleFormSubmit}
+        onPointerEnter={(event) => {
+          if (event.pointerType !== 'touch') {
+            onWakeHoverStart?.()
+          }
+        }}
+        onPointerLeave={() => {
+          onWakeHoverEnd?.()
+        }}
         className="rounded-2xl border border-border bg-card shadow-sm transition-colors focus-within:border-foreground/35 focus-within:ring-1 focus-within:ring-ring/20"
       >
         <textarea
@@ -248,6 +260,7 @@ export function AmaComposer({
               : 'Ask anything, or run /career, /projects, /help…'
           }
           value={value}
+          onPointerDown={onWakeIntent}
           onFocus={onWakeIntent}
           onChange={(event) => {
             onWakeIntent()

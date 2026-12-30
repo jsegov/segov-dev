@@ -9,6 +9,7 @@ export interface ChatFixtureOptions {
   finishDelayMs?: number
   manualFinish?: boolean
   wakeStatus?: WakeFixtureStatus
+  wakeStatuses?: WakeFixtureStatus[]
   stepCount?: number
   stepDelayMs?: number
   manualSteps?: boolean
@@ -66,6 +67,7 @@ export async function installChatFixture(page: Page, options: ChatFixtureOptions
       finishDelayMs,
       manualFinish,
       wakeStatus,
+      wakeStatuses,
       stepCount,
       stepDelayMs,
       manualSteps,
@@ -106,9 +108,14 @@ export async function installChatFixture(page: Page, options: ChatFixtureOptions
         const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined)
 
         if (url.pathname === '/api/chat/wake') {
+          const wakeIndex = counts.wakeRequests
           counts.wakeRequests += 1
+          const nextWakeStatus =
+            wakeStatuses.length > 0
+              ? wakeStatuses[Math.min(wakeIndex, wakeStatuses.length - 1)]
+              : wakeStatus
           return Response.json(
-            { status: wakeStatus },
+            { status: nextWakeStatus },
             { status: 200, headers: { 'Cache-Control': 'no-store' } },
           )
         }
@@ -273,6 +280,7 @@ export async function installChatFixture(page: Page, options: ChatFixtureOptions
       finishDelayMs: options.finishDelayMs ?? 10,
       manualFinish: options.manualFinish ?? false,
       wakeStatus: options.wakeStatus ?? 'warmed',
+      wakeStatuses: options.wakeStatuses ?? [],
       stepCount: options.stepCount ?? 1,
       stepDelayMs: options.stepDelayMs ?? 0,
       manualSteps: options.manualSteps ?? false,

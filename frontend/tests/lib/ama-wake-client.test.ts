@@ -61,4 +61,27 @@ describe('wakeAmaInference', () => {
 
     await expect(wakeAmaInference()).resolves.toBe('failed')
   })
+
+  it('forwards an optional AbortSignal to fetch and returns failed cleanly when aborted', async () => {
+    const controller = new AbortController()
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+      const signal = init?.signal
+      return new Promise<Response>((_resolve, reject) => {
+        signal?.addEventListener(
+          'abort',
+          () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError')),
+          { once: true },
+        )
+      })
+    })
+
+    const wakePromise = wakeAmaInference({ signal: controller.signal })
+    expect(fetchSpy).toHaveBeenCalledWith('/api/chat/wake', {
+      method: 'POST',
+      signal: controller.signal,
+    })
+
+    controller.abort(new DOMException('unmounted', 'AbortError'))
+    await expect(wakePromise).resolves.toBe('failed')
+  })
 })

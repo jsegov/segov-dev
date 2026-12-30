@@ -11,9 +11,14 @@ function isWakeResultState(value: unknown): value is Exclude<AmaWakeUiState, 'id
  * intent. Defensively handles `204`, non-JSON payloads, non-OK HTTP responses,
  * and network errors so UI readiness tracking never throws.
  */
-export async function wakeAmaInference(): Promise<AmaWakeUiState> {
+export async function wakeAmaInference(options?: {
+  signal?: AbortSignal
+}): Promise<AmaWakeUiState> {
   try {
-    const response = await globalThis.fetch('/api/chat/wake', { method: 'POST' })
+    const response = await globalThis.fetch(
+      '/api/chat/wake',
+      options?.signal ? { method: 'POST', signal: options.signal } : { method: 'POST' },
+    )
 
     if (!response.ok) {
       return 'failed'
